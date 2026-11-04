@@ -101,9 +101,9 @@ async def test_the_calendar_answers_and_the_states_fill_in(
     assert [e["start"] for e in events] == [str(day) for day in pickups[:3]]
     assert [e.get("description") for e in events] == [None, "bins out", "bins out"]
     assert result["sources"][TRASH] == {"calendar": 2, "states": 1}
-    # Asked around the window, as far as a calendar trigger's offset reaches.
-    assert asked[0]["start_date_time"] <= start - timedelta(days=2)
-    assert asked[0]["end_date_time"] >= end + timedelta(days=2)
+    # Asked around the window, as far as a calendar trigger's offset reaches: 48 hours either side, in UTC so a DST change in the margin does not shift it by an hour.
+    assert asked[0]["start_date_time"] <= dt_util.as_utc(start) - timedelta(days=2)
+    assert asked[0]["end_date_time"] >= dt_util.as_utc(end) + timedelta(days=2)
     # Asked as the websocket user.
     assert contexts[0].user_id == hass_admin_user.id
 
