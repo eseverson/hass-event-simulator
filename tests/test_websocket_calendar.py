@@ -146,7 +146,7 @@ async def test_a_calendar_trigger_is_suggested_and_validated_with_the_events(
 async def test_a_replay_with_calendars(hass: HomeAssistant, setup, trash_history, hass_ws_client):  # noqa: F811
     start, pickups = trash_history
     client = await hass_ws_client(hass)
-    end = start + timedelta(days=7)
+    end = start + timedelta(days=6, hours=23)
     events = (await calendar_events(client, start, end))["calendars"][TRASH]
     await client.send_json_auto_id(
         {
