@@ -57,7 +57,7 @@ async def test_chain_command_returns_chain(hass: HomeAssistant, setup, hass_ws_c
 
     assert msg["success"], msg
     result = msg["result"]
-    assert set(result) == {"automations", "simulated", "driven", "live_runs", "warnings"}
+    assert set(result) == {"automations", "simulated", "driven", "live_runs", "recorded", "warnings"}
     assert [item["entity_id"] for item in result["automations"]] == ["automation.a", "automation.b"]
     assert [item["entity_id"] for item in result["simulated"]] == ["input_boolean.presence"]
 

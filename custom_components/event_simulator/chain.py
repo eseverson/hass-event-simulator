@@ -220,7 +220,7 @@ async def async_get_chain(
     configs: Mapping[str, dict[str, Any]] | None = None,
     exclude: Collection[str] = (),
 ) -> dict[str, Any]:
-    """The chain an edit to `root` sets off over [start, end), and what a replay of it simulates (spec §2): `{automations, simulated, driven, live_runs, warnings}`; each automation also gives what it `reads`, `fires` and `calls` (rulings R20, R23).
+    """The chain an edit to `root` sets off over [start, end), and what a replay of it simulates (spec §2): `{automations, simulated, driven, live_runs, recorded, warnings}`; each automation also gives what it `reads`, `fires` and `calls` (rulings R20, R23), and `recorded` says whether the recorder still holds the window (ruling R26, `_holds`).
 
     `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. With edits the chain is the union of the edited configs' chain and the live configs' (ruling R22, `build_chains`), and a helper either config of a member writes is simulated. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times of the runs a replay starts too, `_live_runs`). Writes are counted from runs whose actions started in the window or up to `RUN_LOOKBACK` before it, and only where they fall in the window; `live_runs` holds only the runs that started in it. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, one whose settings differ from its window-start state gets `helper_config_changed`, and a running timer whose configured duration cannot be read gets `helper_config_uncertain` (see `_async_simulated`).
     """
@@ -334,6 +334,7 @@ async def async_get_chain(
         "simulated": simulated,
         "driven": [{"entity_id": entity_id, "written_by": writers} for entity_id, writers in sorted(driven.items())],
         "live_runs": _live_runs(runs, members, start),
+        "recorded": _holds(hass, start),
         "warnings": warnings,
     }
 
@@ -388,6 +389,15 @@ async def _async_simulated(hass: HomeAssistant, members: list[str], entities: Ma
         if changed := [f"{key} was {before[key]} at the window start and is {value} now" for key, value in now.items() if key in before and before[key] != value]:
             warnings.append(_warning("helper_config_changed", f"{item['entity_id']}: {'; '.join(changed)}. The replay uses its settings as they are now"))
     return simulated, warnings
+
+
+def _holds(hass: HomeAssistant, start: datetime) -> bool:
+    """Whether the recorder still has states from the window start on (ruling R26): a saved scenario outlives the recorder's `keep_days`, and with the window purged `live_runs` is empty, which is no fault of the replay.
+
+    The recorder keeps the time of its oldest state row (`StatesManager.oldest_ts`, loaded at startup and after each purge); core's history integration asks it the same question, `homeassistant/components/history/helpers.py` `has_states_before`, before it answers from the database. Read only.
+    """
+    oldest = get_instance(hass).states_manager.oldest_ts
+    return oldest is not None and start.timestamp() >= oldest
 
 
 def _live_runs(runs: list[WindowRun], members: list[str], start: datetime) -> dict[str, list[str]]:

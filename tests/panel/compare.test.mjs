@@ -253,3 +253,13 @@ test("chainStale: driven entities a member reads whose calls changed, only with 
   assert.deepEqual([...chainStale(CHAIN, before, null)], []);
   assert.deepEqual([...chainStale(null, before, after)], []);
 });
+
+test("accuracyView is off when the recorder no longer holds the window (ruling R26)", () => {
+  const members = [{ entity_id: "automation.a", alias: "A" }];
+  const baseline = norm([run(0, 0)]);
+  const view = accuracyView({ members, liveRuns: { "automation.a": [] }, recorded: false, baseline, start: T0, end: T0 + 3600e3 });
+  assert.equal(view.off, "recorder");
+  assert.equal(view.text, "Accuracy check off: the recorder no longer has this window");
+  assert.equal(accuracyView({ members, liveRuns: { "automation.a": [iso(0)] }, recorded: true, baseline, start: T0, end: T0 + 3600e3 }).ok, true);
+  assert.equal(accuracyView({ members, liveRuns: { "automation.a": [iso(0)] }, baseline, start: T0, end: T0 + 3600e3 }).ok, true, "a chain that does not say is taken as held");
+});

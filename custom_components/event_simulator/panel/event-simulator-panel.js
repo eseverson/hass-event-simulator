@@ -1180,13 +1180,15 @@ export function pairOf(pairs, side, run) {
 
 /* The accuracy line: the baseline checked against what happened live, or null when the chain
  * says nothing of that (a lone chain: a suggestion, a chain that could not be asked for).
- * `members` ({entity_id, alias}) and `liveRuns` are the chain's; `helpers` the simulated ones with
- * a track ([{entity_id, recorded}]), each compared with the baseline's states of it, where a
- * difference shorter than `toleranceMs` is timing. {ok, matched, live, text, missing: [{entity_id,
- * alias, at}], extra: [...], helpers: [{entity_id, spans}]} */
-export function accuracyView({ members, liveRuns, baseline, helpers = [], start, end, toleranceMs = ACCURACY_TOLERANCE_MS }) {
+ * `members` ({entity_id, alias}), `liveRuns` and `recorded` are the chain's; `helpers` the
+ * simulated ones with a track ([{entity_id, recorded}]), each compared with the baseline's states
+ * of it, where a difference shorter than `toleranceMs` is timing. {ok, matched, live, text,
+ * missing: [{entity_id, alias, at}], extra: [...], helpers: [{entity_id, spans}]}; with `recorded`
+ * false (the recorder has purged the window, ruling R26) only {off: "recorder", text}. */
+export function accuracyView({ members, liveRuns, recorded = true, baseline, helpers = [], start, end, toleranceMs = ACCURACY_TOLERANCE_MS }) {
   const list = asList(members);
   if (!baseline || !list.length || !isObject(liveRuns) || !list.every((m) => Array.isArray(liveRuns[m.entity_id]))) return null;
+  if (recorded === false) return { off: "recorder", text: "Accuracy check off: the recorder no longer has this window" };
   const aliasOf = (id) => list.find((m) => m.entity_id === id)?.alias || id;
   const check = accuracyCheck(liveRuns, baseline, list.map((m) => m.entity_id), toleranceMs);
   const named = (items) => items.map((x) => ({ ...x, alias: aliasOf(x.entity_id) }));
@@ -7488,6 +7490,9 @@ class EventSimulatorPanel extends Base {
   _accuracyHtml() {
     const view = this._accuracy();
     if (!view) return "";
+    if (view.off === "recorder") {
+      return `<div class="row accuracy small muted" title="The recorder has purged this window (older than its keep_days), so there is nothing live to compare the baseline with">${esc(view.text)}</div>`;
+    }
     if (this._tracks.some((t) => t.edited) || this._lanes.some((l) => l.edited)) {
       return `<div class="row accuracy small muted" title="It compares the baseline replay with what happened, which an edited timeline no longer is">Accuracy check off: the timeline is edited</div>`;
     }
@@ -7521,7 +7526,7 @@ class EventSimulatorPanel extends Base {
     const c = this._accCache;
     if (c && c.key.length === key.length && c.key.every((x, i) => x === key[i])) return c.value;
     const helpers = tracks.map((t) => ({ entity_id: t.entity_id, recorded: t.recorded }));
-    const value = accuracyView({ members: chain.automations, liveRuns: chain.live_runs, baseline: this._result, helpers, start: this._window.start, end: this._window.end });
+    const value = accuracyView({ members: chain.automations, liveRuns: chain.live_runs, recorded: chain.recorded, baseline: this._result, helpers, start: this._window.start, end: this._window.end });
     this._accCache = { key, value };
     return value;
   }

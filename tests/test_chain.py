@@ -638,6 +638,18 @@ async def test_chain_live_runs_are_only_the_runs_a_replay_starts(hass: HomeAssis
     assert result["live_runs"] == {"automation.a": [five], "automation.b": [five]}
 
 
+async def test_chain_says_whether_the_recorder_still_holds_the_window(hass: HomeAssistant, freezer: FrozenDateTimeFactory, start: datetime):  # ruling R26
+    """The recorder's oldest state is from setup, ten minutes before the window: it holds the window, but not one a day earlier (a saved scenario older than keep_days reads as that)."""
+    await setup(hass, [automation("a", [on("input_boolean.trigger")], [])], input_boolean={"trigger": {}})
+    await async_wait_recording_done(hass)
+
+    held = await chain_after_window(hass, freezer, start, "automation.a")
+    gone = await async_get_chain(hass, "automation.a", start - timedelta(days=1), start - timedelta(days=1) + timedelta(hours=1))
+
+    assert held["recorded"] is True
+    assert gone["recorded"] is False
+
+
 async def test_chain_counts_writes_of_a_run_that_started_before_the_window(hass: HomeAssistant, freezer: FrozenDateTimeFactory, start: datetime, lights: None):
     """A's run starts five minutes before the window and waits ten, then turns light.hall on inside it: light.hall is driven, though the run is no live run of the window."""
     a = automation("a", [on("input_boolean.trigger")], [{"delay": {"minutes": 10}}, turn_on("light.hall", "light")])
