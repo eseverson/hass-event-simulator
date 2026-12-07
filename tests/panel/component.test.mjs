@@ -365,18 +365,19 @@ test("the chain request carries include and upstream after Add and the checkbox,
   });
 });
 
-test("adding a dropped automation takes it off the exclude list in the next request", async () => {
+test("adding a dropped automation puts it back, as Add back does, without adding it by hand", async () => {
   const p = addPanel();
   p._chainExclude = ["automation.c"];
   p._addMember("automation.c");
   await Promise.resolve();
   assert.deepEqual(p._chainExclude, []);
+  assert.deepEqual(p._chainInclude, []);
   assert.equal("exclude" in p.asked.at(-1), false);
-  assert.deepEqual(p.asked.at(-1).include, ["automation.c"]);
+  assert.equal("include" in p.asked.at(-1), false);
   dispose(p);
 });
 
-test("Remove on an added member takes it out of include and forgets its edit", async () => {
+test("Remove on an added member takes it out of include and keeps its edit", async () => {
   const added = { entity_id: "automation.x", alias: "X", config: {}, edited: false, reasons: [{ kind: "added" }], reads: [], role: "added" };
   const p = addPanel({ extra: [added] });
   p._chainInclude = ["automation.x", "automation.y"];
@@ -390,7 +391,7 @@ test("Remove on an added member takes it out of include and forgets its edit", a
   p._onClick({ target: { closest: () => ({ dataset: { action: "chain-remove", entity: "automation.x" } }) } });
   await Promise.resolve();
   assert.deepEqual(p.asked.at(-1).include, ["automation.y"]);
-  assert.equal(p._memberEdits.has("automation.x"), false);
+  assert.equal(p._memberEdits.has("automation.x"), true, "its edit is kept: it may still be in the chain as a downstream or upstream member");
   dispose(p);
 });
 
@@ -460,5 +461,41 @@ test("with Chain off neither control is drawn", async () => {
   p._chainOn = false;
   const html = p._chainHtml();
   assert.doesNotMatch(html, /chain-add|chain-upstream/);
+  dispose(p);
+});
+
+test("an added automation that no longer exists is left out of the request, with a quiet line to remove it", async () => {
+  const p = addPanel();
+  p._chainInclude = ["automation.gone", "automation.x"];
+  await p._scheduleChain();
+  assert.deepEqual(p.asked.at(-1).include, ["automation.x"]);
+  const html = p._chainHtml();
+  assert.match(html, /Added automation no longer exists: <span class="mono">automation\.gone<\/span> <button class="link" data-action="chain-remove" data-entity="automation\.gone"/);
+  p._onClick({ target: { closest: () => ({ dataset: { action: "chain-remove", entity: "automation.gone" } }) } });
+  await Promise.resolve();
+  assert.deepEqual(p._chainInclude, ["automation.x"]);
+  assert.doesNotMatch(p._chainHtml(), /no longer exists/);
+  dispose(p);
+});
+
+test("added automations are held back until the automation list is in, which asks for the chain again", async () => {
+  const p = addPanel();
+  p._automations = null;
+  p._chainInclude = ["automation.x"];
+  await p._scheduleChain();
+  assert.equal("include" in p.asked.at(-1), false, "nothing unchecked goes out");
+  assert.doesNotMatch(p._chainHtml(), /no longer exists/);
+  // The list arrives (the panel's own load, with the YAML editor already there and the scenario list stubbed).
+  const list = ["a", "b", "x"].map((k) => ({ entity_id: `automation.${k}`, alias: k.toUpperCase() }));
+  const callWS = p._hass.callWS;
+  p._hass = { ...p._hass, callWS: async (msg) => (msg.type === "event_simulator/automations" ? list : callWS(msg)) };
+  p._listScenarios = () => {};
+  defined["ha-yaml-editor"] = class {};
+  try {
+    await p._connect();
+  } finally {
+    delete defined["ha-yaml-editor"];
+  }
+  assert.deepEqual(p.asked.at(-1).include, ["automation.x"], "the chain is asked again with them");
   dispose(p);
 });

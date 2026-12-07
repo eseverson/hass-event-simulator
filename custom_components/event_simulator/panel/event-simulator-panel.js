@@ -3957,6 +3957,8 @@ class EventSimulatorPanel extends Base {
     try {
       this._automations = await this._hass.callWS({ type: "event_simulator/automations" });
       this._loading = null;
+      // A loaded scenario's added automations were held back until they could be checked.
+      if (this._chainOn && this._chainInclude.length && this._chainRoot()) this._scheduleChain();
       if (this._automations.length === 1) return this._selectAutomation(this._automations[0].entity_id);
     } catch (e) {
       this._loading = null;
@@ -4595,10 +4597,18 @@ class EventSimulatorPanel extends Base {
     return configs;
   }
 
-  /* The automations added by hand that the chain is asked to include: those still on this instance (one a saved scenario names that is gone would fail the request with not_found). */
+  /* The automations added by hand that the chain is asked to include: those still on this instance (one a saved scenario names that is gone would fail the request with not_found). None until the automation list is in, which asks for the chain again (see _connect). */
   _includedMembers() {
-    const known = this._automations ? new Set(this._automations.map((a) => a.entity_id)) : null;
-    return this._chainInclude.filter((id) => !known || known.has(id));
+    if (!this._automations) return [];
+    const known = new Set(this._automations.map((a) => a.entity_id));
+    return this._chainInclude.filter((id) => known.has(id));
+  }
+
+  /* The automations added by hand that no longer exist on this instance (once the list is in). */
+  _missingIncluded() {
+    if (!this._automations) return [];
+    const known = new Set(this._automations.map((a) => a.entity_id));
+    return this._chainInclude.filter((id) => !known.has(id));
   }
 
   /* The chain a replay runs: the one asked for (with Chain off, its root alone), else the selected automation alone. */
@@ -4745,25 +4755,19 @@ class EventSimulatorPanel extends Base {
     this._render();
   }
 
-  /* Add an automation to the chain by hand ("Add automation"): what it sets off follows it. A dropped one is put back, since the backend lets exclude win over include. */
+  /* Add an automation to the chain by hand ("Add automation"): what it sets off follows it. A dropped one is put back instead (Add back), as it was. */
   _addMember(entityId) {
+    if (this._chainExclude.includes(entityId)) return this._restoreMember(entityId);
     if (!entityId || entityId === this._entityId || this._chainInclude.includes(entityId)) return;
-    this._chainExclude = this._chainExclude.filter((id) => id !== entityId);
     this._chainInclude = [...this._chainInclude, entityId];
     this._scheduleChain();
     this._render();
   }
 
-  /* Take an added automation out of the chain again, with its edit. */
+  /* Take an added automation out of the chain again. Its edit is kept, like any member's the chain stops reaching: it may still be in as one downstream or upstream. */
   _removeMember(entityId) {
     if (!this._chainInclude.includes(entityId)) return;
     this._chainInclude = this._chainInclude.filter((id) => id !== entityId);
-    if (this._memberEdits.delete(entityId)) this._chainEdits++;
-    if (this._cfgFor === entityId) {
-      this._cfgFor = null;
-      this._cfgError = null;
-      this._renderConfig();
-    }
     this._scheduleChain();
     this._render();
   }
@@ -6476,6 +6480,12 @@ class EventSimulatorPanel extends Base {
           .map((id) => `${esc(this._aliasOf(id))} <button class="link" data-action="chain-restore" data-entity="${esc(id)}" title="Put it back in the chain">Add back</button>`)
           .join(" · ")}</div>`
       : "";
+    const missing = this._missingIncluded();
+    const gone = missing.length
+      ? `<div class="small muted chain-dropped">${missing
+          .map((id) => `Added automation no longer exists: <span class="mono">${esc(id)}</span> <button class="link" data-action="chain-remove" data-entity="${esc(id)}" title="Take it out of the chain">Remove</button>`)
+          .join(" · ")}</div>`
+      : "";
     const upCount = Number(chain.upstream_count) || 0;
     const upstream = `<label class="chain-upstream" title="Also replay the automations that set this one off, and the ones that set those off"><input type="checkbox" id="chain-upstream" ${this._chainUpstream ? "checked" : ""}${!upCount && !this._chainUpstream ? " disabled" : ""}> Include automations that feed this one (${upCount})</label>`;
     const add = `<select id="chain-add"><option value="">Add automation…</option>${addOptions(this._automations, chain, this._chainExclude)
@@ -6487,6 +6497,7 @@ class EventSimulatorPanel extends Base {
         <ol class="chain-list">${items}</ol>
         ${simulated}
         ${dropped}
+        ${gone}
         <div class="chain-controls small">${upstream}${add}</div>
       </details>`;
   }
