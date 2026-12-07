@@ -263,3 +263,21 @@ test("accuracyView is off when the recorder no longer holds the window (ruling R
   assert.equal(accuracyView({ members, liveRuns: { "automation.a": [iso(0)] }, recorded: true, baseline, start: T0, end: T0 + 3600e3 }).ok, true);
   assert.equal(accuracyView({ members, liveRuns: { "automation.a": [iso(0)] }, baseline, start: T0, end: T0 + 3600e3 }).ok, true, "a chain that does not say is taken as held");
 });
+
+test("normalizeResult keeps nested calls under the executed homeassistant.* call that made them, out of the counts (item 22)", () => {
+  const ctx = (id) => ({ id, parent_id: null, user_id: null });
+  const raw = [
+    call(0, 0, { domain: "homeassistant", service: "turn_on", target: { entity_id: ["input_boolean.p", "light.hall"] }, context: ctx("A") }),
+    // C's run, set off by the boolean, may record before the handler's second call (item 23).
+    call(1, 0, { run: 0, context: ctx("C") }),
+    call(0, 0, { domain: "input_boolean", target: null, data: { entity_id: ["input_boolean.p"] }, nested: true, context: ctx("A") }),
+    call(0, 0, { executed: false, target: null, data: { entity_id: ["light.hall"] }, nested: true, context: ctx("A") }),
+  ];
+  const r = norm([run(0, 0), run(1, 0)], raw);
+  assert.deepEqual(r.calls.map((c) => [c.automation, `${c.domain}.${c.service}`, c.nested]), [[0, "homeassistant.turn_on", false], [1, "light.turn_on", false]]);
+  assert.deepEqual(r.calls[0].children.map((c) => [`${c.domain}.${c.service}`, c.executed, c.nested]), [["input_boolean.turn_on", true, true], ["light.turn_on", false, true]]);
+  assert.deepEqual(r.calls[1].children, []);
+  assert.equal(resultRows([{ entity_id: "automation.a" }, { entity_id: "automation.c" }], r)[0].before.calls.length, 1, "a row counts the homeassistant.* call once");
+  // A nested call whose parent is not in the result is left out rather than counted.
+  assert.equal(norm([], [raw[2]]).calls.length, 0);
+});

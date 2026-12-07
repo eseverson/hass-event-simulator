@@ -545,7 +545,7 @@ export function normalizeResult(raw) {
       };
     })
     .filter((run) => Number.isFinite(run.started));
-  const calls = (Array.isArray(r.service_calls) ? r.service_calls : [])
+  const all = (Array.isArray(r.service_calls) ? r.service_calls : [])
     .filter(isObject)
     .map((c) => ({
       t: parseTime(c.at),
@@ -556,9 +556,23 @@ export function normalizeResult(raw) {
       run: c.run ?? null,
       automation: Number.isInteger(c.automation) ? c.automation : null,
       executed: typeof c.executed === "boolean" ? c.executed : null,
+      nested: c.nested === true,
+      children: [],
       raw: c,
     }))
     .filter((c) => Number.isFinite(c.t));
+  // The per-domain calls an executed `homeassistant.*` call's handler makes are recorded `nested`
+  // (#53), in that call's context: they go under it as its `children`, out of the counts and
+  // lists, so the one call is not counted twice. One whose call is not in the result is left out.
+  const calls = [];
+  const byContext = new Map();
+  for (const c of all) {
+    const context = isObject(c.raw.context) ? c.raw.context.id : null;
+    if (!c.nested) {
+      calls.push(c);
+      if (context != null) byContext.set(context, c);
+    } else if (context != null && byContext.has(context)) byContext.get(context).children.push(c);
+  }
   const warnings = (Array.isArray(r.warnings) ? r.warnings : []).map(normalizeWarning);
   // The states of the helpers the scenario asked for (#43, #44): {entity_id: [{at, state}]}.
   const helperStates = isObject(r.helper_states) ? Object.fromEntries(Object.entries(r.helper_states).filter(([, v]) => Array.isArray(v))) : {};
@@ -7630,6 +7644,7 @@ class EventSimulatorPanel extends Base {
               <span class="mono"><strong>${esc(c.domain)}.${esc(c.service)}</strong></span>
               ${c.target ? `<span class="mono small">target ${esc(JSON.stringify(c.target))}</span>` : ""}
               ${c.data && Object.keys(c.data).length ? `<span class="mono small">data ${esc(JSON.stringify(c.data))}</span>` : ""}
+              ${c.children.length ? `<span class="small muted">which called ${c.children.map((n) => `<span class="mono">${esc(n.domain)}.${esc(n.service)}</span>${n.executed ? " (run)" : ""}`).join(", ")}</span>` : ""}
             </div>`
           )
           .join("")}</div>`
