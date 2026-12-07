@@ -590,6 +590,16 @@ export const WARNING_LABELS = {
   validation_failed: "The sandbox could not check the suggestions",
   partly_validated: "Some suggestions were not checked in the sandbox",
   validation_capped: "Some suggestions fire too often to check in the sandbox",
+  // The chain (chain.py) and an interacting replay of it (#53).
+  templated_target: "Helper targets written as templates",
+  chain_through_script: "The chain is not followed through scripts",
+  chain_truncated: "The chain was cut short",
+  helper_config_changed: "Helper settings changed since the window",
+  helper_config_unreadable: "Helpers that replay from history instead",
+  helper_config_uncertain: "Helper settings that could not be read for sure",
+  simulated_input_skipped: "Recorded changes of simulated helpers that were skipped",
+  runaway_loop: "Automations stopped for setting themselves off without end",
+  unresolved_target: "Call targets the sandbox could not resolve",
 };
 
 /* A heading for a warning code nobody listed: `some_code` -> "Some code". */
@@ -801,14 +811,16 @@ export function splitSimulatedInputs(tracks, chain, start) {
   return { tracks: out, inputs, dropped };
 }
 
-/* The recorded bus events the sandbox does not recreate: every `timer.*` of a simulated timer
- * (kept inputs run real timer calls, which fire these) and the ones a recreated run fired. */
+/* Whether the sandbox fires this recorded bus event itself: every `timer.*` of a simulated
+ * timer (kept inputs run real timer calls, which fire these) and the ones a recreated run fired. */
+export function isRecreatedBusEvent(ev, chain, start) {
+  if (String(ev?.event_type).startsWith("timer.") && simulatedIds(chain).has(ev.data?.entity_id)) return true;
+  return isRecreated(ev?.origin, null, chain, start);
+}
+
+/* The recorded bus events the sandbox does not recreate (see isRecreatedBusEvent). */
 export function filterRecreatedBusEvents(busEvents, chain, start) {
-  const simulated = simulatedIds(chain);
-  return (busEvents || []).filter((ev) => {
-    if (String(ev.event_type).startsWith("timer.") && simulated.has(ev.data?.entity_id)) return false;
-    return !isRecreated(ev.origin, null, chain, start);
-  });
+  return (busEvents || []).filter((ev) => !isRecreatedBusEvent(ev, chain, start));
 }
 
 /* The scenario for an interacting replay: `automations` in chain order (an edited config in
@@ -816,11 +828,11 @@ export function filterRecreatedBusEvents(busEvents, chain, start) {
  * are kept as `simulated_inputs`. A helper's window-start state stays in `initial_states` (the
  * engine takes it out to restore the helper) but its events never go in `events`. A chain of
  * only its root is exactly `buildScenario` (spec goal 7). */
-export function buildChainScenario({ chain, configs = {}, start, end, tracks, busEvents = [], calendars = {}, lanes = null }) {
+export function buildChainScenario({ chain, configs = {}, start, end, tracks, busEvents = [], calendars = {}, helpers = [], lanes = null }) {
   const members = chain.automations;
   const configOf = (a) => configs[a.entity_id] ?? a.config;
   if (members.length === 1 && !(chain.simulated || []).length) {
-    return buildScenario({ automation: configOf(members[0]), start, end, tracks, busEvents, calendars, lanes });
+    return buildScenario({ automation: configOf(members[0]), start, end, tracks, busEvents, calendars, helpers, lanes });
   }
   const automations = members.map(configOf);
   const split = splitSimulatedInputs(tracks, chain, start);
@@ -836,7 +848,9 @@ export function buildChainScenario({ chain, configs = {}, start, end, tracks, bu
     for (const id of calendarTriggerEntities(config)) named.add(id);
   }
   // buildScenario reads one automation's triggers; the chain's bus events and calendars are the union over its members.
-  const scenario = buildScenario({ automation: automations[0], start, end, tracks: [...split.tracks, ...initials], busEvents: [], calendars: {}, lanes });
+  // The lanes' events go as they are, but for the ones the sandbox fires itself.
+  const kept = lanes && lanes.map((l) => ({ ...l, events: filterRecreatedBusEvents(l.events, chain, start) }));
+  const scenario = buildScenario({ automation: automations[0], start, end, tracks: [...split.tracks, ...initials], busEvents: [], calendars: {}, helpers, lanes: kept });
   delete scenario.automation;
   if (!lanes) {
     const wanted = busEventsFor(bus, types, start, end);
@@ -849,6 +863,84 @@ export function buildChainScenario({ chain, configs = {}, start, end, tracks, bu
   scenario.simulated = chain.simulated.map(({ entity_id, domain, config }) => ({ entity_id, domain, config }));
   scenario.simulated_inputs = split.inputs;
   return scenario;
+}
+
+/* The chain of the selected automation alone, for when there is no chain to ask for (a
+ * suggestion, a backend without the command) or asking failed: it replays as buildScenario. */
+export function loneChain(entityId, config, alias = entityId) {
+  return { automations: [{ entity_id: entityId, alias, config, edited: false, reasons: [] }], simulated: [], driven: [], live_runs: {}, warnings: [] };
+}
+
+/* What a track is in the replay: "simulated" (a helper the chain writes, run in the sandbox),
+ * "stale" (`stale`, a Set or list, has it: its history came from the automations being
+ * changed) or "replayed" (its recorded history, as it happened). */
+export function trackBadge(entityId, chain, stale = null) {
+  if (simulatedIds(chain).has(entityId)) return "simulated";
+  const isStale = stale instanceof Set ? stale.has(entityId) : asList(stale).includes(entityId);
+  return isStale ? "stale" : "replayed";
+}
+
+/* Why a member is in the chain, as the end of a sentence about it, naming the member it
+ * links from by its alias in `chain`. */
+export function reasonText(reason, chain) {
+  const by = reason?.written_by;
+  const who = (chain?.automations || []).find((a) => a.entity_id === by)?.alias || by || "another automation";
+  switch (reason?.kind) {
+    case "reads":
+      return `reads ${reason.entity_id}, which ${who} writes`;
+    case "event":
+      return `listens for ${reason.event_type} events, which ${who} fires`;
+    case "timer_event":
+      return `listens for ${reason.event_type} of ${reason.entity_id}, a timer ${who} runs`;
+    case "calls":
+      return `${who} turns it on or off, or triggers it`;
+    default:
+      return `is linked to ${who}`;
+  }
+}
+
+/* The entities a chain's tracks are for: the selected automation's own (`rootIds`), then the
+ * helpers the chain simulates, then what the other members reference (`referenced`, a Map or
+ * object of entity_id -> ids), each once, at most `max`. {ids, total}: total before the cut. */
+export function chainTrackIds(rootIds, chain, referenced, max) {
+  const ids = new Set(rootIds || []);
+  for (const s of chain?.simulated || []) ids.add(s.entity_id);
+  const of = (id) => (referenced instanceof Map ? referenced.get(id) : referenced?.[id]) || [];
+  for (const a of (chain?.automations || []).slice(1)) for (const id of of(a.entity_id)) ids.add(id);
+  return { ids: [...ids].slice(0, max), total: ids.size };
+}
+
+/* The indexes of a track's changes the sandbox makes itself, which the replay leaves out (see
+ * splitSimulatedInputs): only simulated helpers and the chain's own automations have any. */
+export function droppedChanges(track, chain, start) {
+  const id = track.entity_id;
+  const out = new Set();
+  if (!simulatedIds(chain).has(id) && !chainMembers(chain).has(id)) return out;
+  track.events.forEach((ev, i) => {
+    if (isRecreated(ev.origin, id, chain, start, ev.state)) out.add(i);
+  });
+  return out;
+}
+
+/* The members a replay of `chain` reports it could not load (`automations[].loaded: false`):
+ * [{index, entity_id, alias, error}], matched by their place in the chain (ruling R2). */
+export function refusedMembers(raw, chain) {
+  const members = chain?.automations || [];
+  return asList(raw?.automations)
+    .filter((item) => isObject(item) && item.loaded === false && Number.isInteger(item.index) && members[item.index])
+    .map((item) => ({ index: item.index, entity_id: members[item.index].entity_id, alias: members[item.index].alias, error: item.error ?? null }));
+}
+
+/* One config whose triggers (and actions, where `wait_for_trigger` may hold device triggers)
+ * are those of every config given, for what the panel reads off triggers: the lanes, the bus
+ * event types and the calendars a replay needs. One config is itself; none is null. */
+export function chainTriggerConfig(configs) {
+  const list = asList(configs).filter(isObject);
+  if (list.length <= 1) return list[0] ?? null;
+  return {
+    triggers: list.flatMap((c) => asList(c.triggers ?? c.trigger)),
+    actions: list.map((c) => c.actions ?? c.action ?? []),
+  };
 }
 
 // ---- comparing two replays of a chain ------------------------------------------
@@ -1058,13 +1150,15 @@ export function calendarLane(events, tz, start, end, fmt = (ms) => new Date(ms).
 
 /* Recorded bus events (#35): zha_event, tag_scanned, ... of the window, from the recorder's
  * events table (history.async_get_bus_events), Home Assistant's own bookkeeping left out. */
-export function busEventsMessage(start, end, types = null) {
+export function busEventsMessage(start, end, types = null, { origins = false } = {}) {
   return {
     type: "event_simulator/bus_events",
     start: new Date(start).toISOString(),
     end: new Date(end).toISOString(),
     // Only the types the lanes need (#48), so a busy unrelated type cannot crowd them out of the cap.
     ...(types ? { event_types: types } : {}),
+    // Who fired each one (#53), so a replay of a chain leaves out the ones it fires itself.
+    ...(origins ? { origins: true } : {}),
   };
 }
 
@@ -1412,9 +1506,10 @@ export function simulateMessage(scenario) {
 }
 
 /* The cancellable event_simulator/simulate/subscribe request auto-run sends: acknowledged at
- * once, answered by one event (see replayOutcome); unsubscribing kills the replay. */
-export function simulateSubscribeMessage(scenario) {
-  return { ...simulateMessage(scenario), type: "event_simulator/simulate/subscribe" };
+ * once, answered by one event (see replayOutcome); unsubscribing kills the replay. A newer
+ * replay supersedes only one of the same `role` ("baseline" or "after", #53). */
+export function simulateSubscribeMessage(scenario, role = null) {
+  return { ...simulateMessage(scenario), type: "event_simulator/simulate/subscribe", ...(role ? { role } : {}) };
 }
 
 /* What a simulate/subscribe event (or a rejected subscribe, as {error}) means for the panel:
@@ -2246,9 +2341,11 @@ export function tracksFromScenario(scenario) {
   );
 }
 
-/* A comparable key for a state write, whatever format its time strings arrived in. */
+/* A comparable key for a state write, whatever format its time strings arrived in. Who made
+ * it (`origin`, #53) is left out: a scenario saved before origins still matches its history. */
 function itemKey(item) {
-  return stableStringify({ ...item, at: parseTime(item.at) });
+  const { origin, ...rest } = item;
+  return stableStringify({ ...rest, at: parseTime(item.at) });
 }
 
 /* A loaded timeline with every unedited item swapped for the equal item of the recorded

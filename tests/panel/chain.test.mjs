@@ -3,13 +3,29 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  adoptRecorded,
   buildChainScenario,
   buildScenario,
+  busEventsMessage,
+  calendarTriggerEntities,
   chainMessage,
+  chainTrackIds,
+  chainTriggerConfig,
+  deviceTriggerKey,
+  droppedChanges,
+  eventTriggerTypes,
   filterRecreatedBusEvents,
   isRecreated,
+  isRecreatedBusEvent,
+  loneChain,
   parseTime,
+  reasonText,
+  refusedMembers,
+  simulateSubscribeMessage,
   splitSimulatedInputs,
+  timelineEdited,
+  trackBadge,
+  warningLabel,
 } from "../../custom_components/event_simulator/panel/event-simulator-panel.js";
 
 const START = parseTime("2026-01-01T00:00:00Z");
@@ -169,4 +185,153 @@ test("buildChainScenario: a chain of one is exactly buildScenario", () => {
   const args = { start: START, end: END, tracks: tracks(), busEvents: [], calendars: {}, lanes: null };
   assert.deepEqual(buildChainScenario({ chain: solo, configs: {}, ...args }), buildScenario({ automation: CFG_A, ...args }));
   assert.deepEqual(buildChainScenario({ chain: solo, configs: { "automation.a": CFG_B }, ...args }), buildScenario({ automation: CFG_B, ...args }));
+});
+
+// ---- what the panel shows for a chain (Task 10) ----------------------------------
+
+test("trackBadge: simulated helpers, stale entities, and everything else replayed", () => {
+  assert.equal(trackBadge("timer.hall_occupancy", chain), "simulated");
+  assert.equal(trackBadge("binary_sensor.door", chain), "replayed");
+  assert.equal(trackBadge("light.hall", chain, new Set(["light.hall"])), "stale");
+  assert.equal(trackBadge("light.hall", chain, ["light.hall"]), "stale");
+  assert.equal(trackBadge("timer.hall_occupancy", chain, ["timer.hall_occupancy"]), "simulated", "a simulated helper is never stale");
+  assert.equal(trackBadge("automation.b", chain), "replayed", "a member's own entity is no simulated helper");
+  assert.equal(trackBadge("binary_sensor.door", null), "replayed");
+});
+
+test("buildChainScenario forwards the helpers a suggestion needs", () => {
+  const helpers = [{ domain: "trend", entityId: "binary_sensor.rising", options: { sample_duration: 600 } }];
+  const solo = loneChain("automation.a", CFG_A, "A");
+  const args = { start: START, end: END, tracks: tracks(), busEvents: [], calendars: {}, lanes: null };
+  assert.deepEqual(buildChainScenario({ chain: solo, configs: {}, helpers, ...args }), buildScenario({ automation: CFG_A, helpers, ...args }));
+  assert.deepEqual(buildChainScenario({ chain: solo, configs: {}, helpers, ...args }).helpers, [{ domain: "trend", options: { sample_duration: 600 }, entity_id: "binary_sensor.rising" }]);
+  const scenario = buildChainScenario({ chain, configs: {}, helpers, ...args });
+  assert.deepEqual(scenario.helpers, [{ domain: "trend", options: { sample_duration: 600 }, entity_id: "binary_sensor.rising" }]);
+  assert.equal("helpers" in buildChainScenario({ chain, configs: {}, ...args }), false);
+});
+
+test("buildChainScenario leaves recreated events out of the lanes too", () => {
+  const lane = (type, events) => ({ id: `event:${type}`, kind: "event", event_type: type, events });
+  const lanes = [
+    lane("timer.finished", [
+      { at: IN, event_type: "timer.finished", data: { entity_id: "timer.hall_occupancy" }, origin: { kind: "none" } },
+      { at: IN, event_type: "timer.finished", data: { entity_id: "timer.other" }, origin: { kind: "none" } },
+    ]),
+    lane("my_event", [
+      { at: IN, event_type: "my_event", data: {}, origin: auto("automation.a", IN) },
+      { at: "2026-01-01T11:00:00Z", event_type: "my_event", data: { by: "hand" }, edited: true },
+    ]),
+  ];
+  const scenario = buildChainScenario({ chain, configs: {}, start: START, end: END, tracks: tracks(), lanes });
+  assert.deepEqual(scenario.bus_events.map((e) => [e.event_type, e.data.entity_id ?? e.data.by]), [["timer.finished", "timer.other"], ["my_event", "hand"]]);
+});
+
+test("isRecreatedBusEvent: what filterRecreatedBusEvents leaves out", () => {
+  assert.equal(isRecreatedBusEvent({ event_type: "timer.finished", data: { entity_id: "timer.hall_occupancy" } }, chain, START), true);
+  assert.equal(isRecreatedBusEvent({ event_type: "my_event", data: {}, origin: auto("automation.a", IN) }, chain, START), true);
+  assert.equal(isRecreatedBusEvent({ event_type: "my_event", data: {}, origin: auto("automation.out", IN) }, chain, START), false);
+  assert.equal(isRecreatedBusEvent({ event_type: "timer.finished", data: { entity_id: "timer.hall_occupancy" } }, null, START), false);
+});
+
+test("loneChain is the selected automation alone, which replays exactly as buildScenario", () => {
+  const solo = loneChain("automation.a", CFG_A, "A");
+  assert.deepEqual(solo, {
+    automations: [{ entity_id: "automation.a", alias: "A", config: CFG_A, edited: false, reasons: [] }],
+    simulated: [],
+    driven: [],
+    live_runs: {},
+    warnings: [],
+  });
+  const args = { start: START, end: END, tracks: tracks(), busEvents: [], calendars: {}, lanes: null };
+  assert.deepEqual(buildChainScenario({ chain: solo, configs: {}, ...args }), buildScenario({ automation: CFG_A, ...args }));
+});
+
+test("reasonText says why a member is in the chain, naming the writer by its alias", () => {
+  const named = { automations: [{ entity_id: "automation.a", alias: "Hall motion" }] };
+  assert.equal(reasonText({ kind: "reads", entity_id: "input_boolean.evening_presence", written_by: "automation.a" }, named), "reads input_boolean.evening_presence, which Hall motion writes");
+  assert.equal(reasonText({ kind: "event", event_type: "hall_clear", written_by: "automation.a" }, named), "listens for hall_clear events, which Hall motion fires");
+  assert.equal(
+    reasonText({ kind: "timer_event", event_type: "timer.finished", entity_id: "timer.hall_occupancy", written_by: "automation.a" }, named),
+    "listens for timer.finished of timer.hall_occupancy, a timer Hall motion runs"
+  );
+  assert.equal(reasonText({ kind: "calls", entity_id: "automation.b", written_by: "automation.a" }, named), "Hall motion turns it on or off, or triggers it");
+  assert.equal(reasonText({ kind: "reads", entity_id: "input_boolean.x", written_by: "automation.gone" }, named), "reads input_boolean.x, which automation.gone writes");
+  assert.equal(reasonText({ kind: "something_new", written_by: "automation.a" }, named), "is linked to Hall motion");
+});
+
+test("chainTrackIds: the selected automation's entities, then the simulated helpers, then the other members', each once, cut at the limit", () => {
+  const referenced = new Map([
+    ["automation.b", ["sun.sun", "timer.hall_occupancy"]],
+    ["automation.c", ["input_boolean.away", "light.hall"]],
+  ]);
+  const all = chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], chain, referenced, 50);
+  assert.deepEqual(all.ids, ["binary_sensor.door", "timer.hall_occupancy", "input_boolean.away", "sun.sun", "light.hall"]);
+  assert.equal(all.total, 5);
+  const cut = chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], chain, referenced, 3);
+  assert.deepEqual(cut.ids, ["binary_sensor.door", "timer.hall_occupancy", "input_boolean.away"]);
+  assert.equal(cut.total, 5);
+  assert.deepEqual(chainTrackIds(["x.y"], null, new Map(), 50), { ids: ["x.y"], total: 1 });
+  assert.deepEqual(chainTrackIds([], chain, { "automation.c": ["light.hall"] }, 50).ids, ["timer.hall_occupancy", "input_boolean.away", "light.hall"], "a plain object works too");
+});
+
+test("droppedChanges: the indexes of the changes the sandbox recreates, on simulated and member tracks only", () => {
+  const [door, timer, automationB] = tracks();
+  assert.deepEqual([...droppedChanges(timer, chain, START)], [0, 1]);
+  assert.deepEqual([...droppedChanges(automationB, chain, START)], [0]);
+  assert.deepEqual([...droppedChanges({ ...door, events: [{ at: IN, state: "on", origin: auto("automation.a", IN) }] }, chain, START)], [], "a replayed entity keeps every change");
+  assert.deepEqual([...droppedChanges(timer, null, START)], []);
+});
+
+test("refusedMembers: the members a replay reports loaded: false, by their place in the chain", () => {
+  const raw = {
+    runs: [],
+    automations: [
+      { index: 0, entity_id: "automation.event_simulator_replay_0", loaded: true, error: null, run_count: 2 },
+      { index: 1, entity_id: "automation.whatever", loaded: false, error: { code: "invalid_automation", message: "bad trigger" }, run_count: 0 },
+      { index: 2, entity_id: "automation.c", loaded: true, error: { code: "runaway_loop", message: "stopped" }, run_count: 9 },
+    ],
+  };
+  assert.deepEqual(refusedMembers(raw, chain), [{ index: 1, entity_id: "automation.b", alias: "B", error: { code: "invalid_automation", message: "bad trigger" } }]);
+  assert.deepEqual(refusedMembers({ runs: [] }, chain), []);
+  assert.deepEqual(refusedMembers(null, chain), []);
+  assert.deepEqual(refusedMembers({ automations: [{ index: 7, loaded: false }] }, chain), [], "an index the chain does not have names nobody");
+});
+
+test("chainTriggerConfig: one member is its own config; several are the union of their triggers and actions", () => {
+  assert.equal(chainTriggerConfig([CFG_A]), CFG_A);
+  assert.equal(chainTriggerConfig([]), null);
+  const device = { trigger: "device", domain: "zha", device_id: "d1", type: "remote_button_short_press", subtype: "on" };
+  const cal = { alias: "Cal", triggers: [{ trigger: "calendar", entity_id: "calendar.work", event: "start" }, device], actions: [] };
+  const waits = { alias: "W", trigger: { platform: "event", event_type: "hall_clear" }, action: [{ wait_for_trigger: [{ ...device, device_id: "d2" }] }] };
+  const union = chainTriggerConfig([CFG_A, CFG_B, cal, waits]);
+  assert.deepEqual([...eventTriggerTypes(union)].sort(), ["hall_clear", "timer.finished"]);
+  assert.deepEqual([...calendarTriggerEntities(union)], ["calendar.work"]);
+  assert.match(deviceTriggerKey(union), /"d1"/);
+  assert.match(deviceTriggerKey(union), /"d2"/, "device triggers inside actions count, as in one config");
+});
+
+test("the subscribe request carries the replay's role when given", () => {
+  const scenario = { start: "a", end: "b", automation: {}, events: [] };
+  assert.equal(simulateSubscribeMessage(scenario, "baseline").role, "baseline");
+  assert.equal("role" in simulateSubscribeMessage(scenario), false);
+});
+
+test("the bus_events request asks for origins when told to", () => {
+  assert.equal(busEventsMessage(START, END, null, { origins: true }).origins, true);
+  assert.equal("origins" in busEventsMessage(START, END, ["zha_event"]), false);
+});
+
+test("adoptRecorded matches saved changes to recorded ones whatever their origin", () => {
+  const at = "2026-01-01T10:00:00Z";
+  const recorded = { initial: null, events: [{ at, entity_id: "input_boolean.away", state: "on", attributes: {}, origin: { kind: "user", user_id: "u1" } }] };
+  const saved = { initial: null, events: [{ at, entity_id: "input_boolean.away", state: "on", attributes: {} }] };
+  const adopted = adoptRecorded(saved, recorded);
+  assert.equal(adopted.events[0], recorded.events[0], "a scenario saved before origins still reads as unedited");
+  assert.equal(timelineEdited(adopted, recorded), false);
+});
+
+test("chain warnings have headings of their own", () => {
+  assert.equal(warningLabel("templated_target"), "Helper targets written as templates");
+  assert.equal(warningLabel("chain_through_script"), "The chain is not followed through scripts");
+  assert.equal(warningLabel("simulated_input_skipped"), "Recorded changes of simulated helpers that were skipped");
 });
