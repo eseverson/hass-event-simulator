@@ -92,7 +92,6 @@ from homeassistant.const import (
 from homeassistant.core import (
     Context,
     HomeAssistant,
-    ServiceCall,
     ServiceRegistry,
     SupportsResponse,
     valid_entity_id,
@@ -111,6 +110,7 @@ from homeassistant.helpers import (
 from homeassistant.helpers import trigger as trigger_helper
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.json import ExtendedJSONEncoder
+from homeassistant.helpers.target import TargetSelection, async_extract_referenced_entity_ids
 from homeassistant.helpers.trace import script_execution_set, trace_id_get
 from homeassistant.loader import IntegrationNotFound, async_get_integration
 from homeassistant.setup import async_setup_component
@@ -1115,6 +1115,7 @@ class _Replay:
         # The simulated helpers' entity ids and domains, for `executes`.
         self._simulated_ids = {entry.entity_id for entry in scenario.simulated}
         self._simulated_domains = {entry.domain for entry in scenario.simulated}
+        self._target_warned = False
 
     def now(self) -> datetime:
         return self.clock.utcnow()
@@ -1609,8 +1610,11 @@ class _Replay:
         selector = {key: value for key in ("entity_id", "device_id", "area_id", "floor_id", "label_id") if (value := (target or {}).get(key, data.get(key))) is not None}
         try:
             ids |= {entity_id.lower() for entity_id in _resolve_target(self.hass, selector)}
-        except Exception:  # noqa: BLE001 - a malformed target is only recorded, as before
-            _LOGGER.debug("Could not resolve the target %s", selector, exc_info=True)
+        except (HomeAssistantError, TypeError, ValueError, AttributeError) as err:
+            # A malformed target (a number or object where ids belong): the call is only recorded, and the result says so once.
+            if not self._target_warned:
+                self._target_warned = True
+                self.warnings.append(_warning("unresolved_target", f"A homeassistant.* call's target {selector} could not be resolved ({err!r}), so the call is only recorded", self.now()))
         return ids
 
     def _names_only_runaways(self, data: dict[str, Any], target: dict[str, Any] | None) -> bool:
@@ -1925,15 +1929,8 @@ def _entity_ids(data: dict[str, Any], target: dict[str, Any] | None) -> list[str
 
 
 def _resolve_target(hass: HomeAssistant, selector: dict[str, Any]) -> set[str]:
-    """Every entity id a service target selects (named, or reached by area, device, floor or label), by Home Assistant's own resolver: `helpers.target` on current releases (2026.2 and later), `helpers.service` before that."""
-    try:
-        from homeassistant.helpers.target import TargetSelectorData, async_extract_referenced_entity_ids
-    except ImportError:
-        from homeassistant.helpers.service import async_extract_referenced_entity_ids
-
-        selected = async_extract_referenced_entity_ids(hass, ServiceCall(hass, "homeassistant", "turn_on", selector), False)
-    else:
-        selected = async_extract_referenced_entity_ids(hass, TargetSelectorData(selector), False)
+    """Every entity id a service target selects (named, or reached by area, device, floor or label), by Home Assistant's own resolver in `helpers.target`; `TargetSelection` and this signature exist from 2026.2 on (`TargetSelectorData` is deprecated there)."""
+    selected = async_extract_referenced_entity_ids(hass, TargetSelection(selector), False)
     return {*selected.referenced, *selected.indirectly_referenced}
 
 
