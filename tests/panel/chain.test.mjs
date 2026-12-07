@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 import {
   accuracyView,
+  addOptions,
   adoptRecorded,
   buildChainScenario,
   buildScenario,
@@ -27,6 +28,7 @@ import {
   normalizeResult,
   parseTime,
   readChainPref,
+  readUpstreamPref,
   reasonText,
   refusedMembers,
   resultRows,
@@ -40,6 +42,7 @@ import {
   trackBadge,
   warningLabel,
   writeAutoRunPref,
+  UPSTREAM_KEY,
 } from "../../custom_components/event_simulator/panel/event-simulator-panel.js";
 
 const START = parseTime("2026-01-01T00:00:00Z");
@@ -672,4 +675,61 @@ test("rootView cuts a chain replay's result to its root at once when Chain goes 
   assert.equal(rootView(result, lone).result, result);
   assert.equal(rootView(result, lone).chain, lone);
   assert.deepEqual(rootView(null, chain), { result: null, chain });
+});
+
+// ---- adding automations and the upstream checkbox (#53) ------------------------
+
+test("chainMessage carries include only when something is added, and upstream only when on", () => {
+  const plain = chainMessage("automation.a", START, END, { include: [], upstream: false });
+  assert.equal("include" in plain, false);
+  assert.equal("upstream" in plain, false);
+  const msg = chainMessage("automation.a", START, END, { include: ["automation.x"], upstream: true, exclude: ["automation.c"] });
+  assert.deepEqual(msg.include, ["automation.x"]);
+  assert.equal(msg.upstream, true);
+  assert.deepEqual(msg.exclude, ["automation.c"]);
+});
+
+test("the upstream checkbox's preference is off until switched on, and survives storage that throws", () => {
+  const storage = memoryStorage();
+  assert.equal(UPSTREAM_KEY, "event_simulator.chain_upstream");
+  assert.equal(readUpstreamPref(storage), false, "off by default");
+  writeAutoRunPref(true, storage, UPSTREAM_KEY);
+  assert.equal(readUpstreamPref(storage), true);
+  writeAutoRunPref(false, storage, UPSTREAM_KEY);
+  assert.equal(readUpstreamPref(storage), false);
+  assert.equal(readUpstreamPref({ getItem: () => { throw new Error("blocked"); } }), false);
+  assert.equal(readUpstreamPref(undefined), false);
+});
+
+test("reasonText: an added member is added by you, an upstream one feeds the member it links into", () => {
+  const named = { automations: [{ entity_id: "automation.c", alias: "Hall light" }, { entity_id: "automation.a", alias: "Presence" }] };
+  assert.equal(reasonText({ kind: "added" }, named), "added by you");
+  assert.equal(reasonText({ kind: "reads", entity_id: "input_boolean.evening_presence", written_by: "automation.a", read_by: "automation.c" }, named), "feeds Hall light: writes input_boolean.evening_presence");
+  assert.equal(reasonText({ kind: "event", event_type: "hall_clear", written_by: "automation.a", read_by: "automation.c" }, named), "feeds Hall light: fires hall_clear events");
+  assert.equal(
+    reasonText({ kind: "timer_event", event_type: "timer.finished", entity_id: "timer.hall", written_by: "automation.a", read_by: "automation.c" }, named),
+    "feeds Hall light: runs timer.hall, whose timer.finished it listens for"
+  );
+  assert.equal(reasonText({ kind: "calls", entity_id: "automation.c", written_by: "automation.a", read_by: "automation.c" }, named), "feeds Hall light: turns it on or off, or triggers it");
+  assert.equal(reasonText({ kind: "reads", entity_id: "input_boolean.x", written_by: "automation.a", read_by: "automation.gone" }, named), "feeds automation.gone: writes input_boolean.x", "a member without an alias goes by its entity id");
+});
+
+test("addOptions: every automation not in the chain, dropped ones included, sorted by alias then entity id", () => {
+  const chain = { automations: [{ entity_id: "automation.a", alias: "Hall motion" }, { entity_id: "automation.b", alias: "Hall clear" }] };
+  const automations = [
+    { entity_id: "automation.z", alias: "Zebra" },
+    { entity_id: "automation.a", alias: "Hall motion" },
+    { entity_id: "automation.d", alias: "Alarm" },
+    { entity_id: "automation.c", alias: "Alarm" },
+    { entity_id: "automation.b", alias: "Hall clear" },
+    { entity_id: "automation.e", alias: "Evening" },
+  ];
+  assert.deepEqual(addOptions(automations, chain, ["automation.e"]), [
+    { entity_id: "automation.c", alias: "Alarm" },
+    { entity_id: "automation.d", alias: "Alarm" },
+    { entity_id: "automation.e", alias: "Evening" },
+    { entity_id: "automation.z", alias: "Zebra" },
+  ]);
+  assert.deepEqual(addOptions([{ entity_id: "automation.q" }], null, []), [{ entity_id: "automation.q", alias: "automation.q" }], "no chain yet: everything; no alias: the entity id");
+  assert.deepEqual(addOptions(null, chain, []), []);
 });

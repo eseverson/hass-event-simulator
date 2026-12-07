@@ -330,13 +330,24 @@ test("a saved chain loads back: root, dropped members and member edits", () => {
   // What the store hands back: the body as saved, the events packed.
   const stored = { ...saveMessage(scenarioPayload({ ...plain, chain })), scenario_id: "s1" };
   assert.equal(stored.automation_entity_id, "automation.a");
-  assert.deepEqual(chainFromScenario(stored), chain);
+  assert.deepEqual(chainFromScenario(stored), { ...chain, included: [], upstream: false });
   assert.deepEqual(scenarioPayload({ ...plain, chain: chainFromScenario(stored) }).chain, chain, "saving it again changes nothing");
 });
 
+test("the save payload keeps the added automations and the upstream checkbox, only when used, and they load back", () => {
+  const plain = { name: "Hall", entityId: "automation.a", automation: AUTOMATION, ...WIN, tracks: panelTracks() };
+  assert.deepEqual(scenarioPayload({ ...plain, chain: { excluded: [], included: [], upstream: false, configs: {} } }).chain, { excluded: [] }, "unused: as before");
+  const used = scenarioPayload({ ...plain, chain: { excluded: [], included: ["automation.x"], upstream: true, configs: {} } });
+  assert.deepEqual(used.chain, { excluded: [], included: ["automation.x"], upstream: true });
+  const stored = { ...saveMessage(used), scenario_id: "s1" };
+  assert.deepEqual(chainFromScenario(stored), { excluded: [], included: ["automation.x"], upstream: true, configs: {} });
+  assert.deepEqual(chainFromScenario({ chain: { excluded: [], included: ["automation.x", 4], upstream: 1 } }), { excluded: [], included: ["automation.x"], upstream: false, configs: {} }, "only true is on");
+});
+
 test("a scenario saved without a chain loads as the root alone, and junk is left out", () => {
-  assert.deepEqual(chainFromScenario({ automation: AUTOMATION }), { excluded: [], configs: {} });
-  assert.deepEqual(chainFromScenario(null), { excluded: [], configs: {} });
-  assert.deepEqual(chainFromScenario({ chain: { excluded: "automation.c", configs: [] } }), { excluded: [], configs: {} });
-  assert.deepEqual(chainFromScenario({ chain: { excluded: ["automation.c", 3], configs: { "automation.b": CFG_B, "automation.d": "text" } } }), { excluded: ["automation.c"], configs: { "automation.b": CFG_B } });
+  const none = { excluded: [], included: [], upstream: false, configs: {} };
+  assert.deepEqual(chainFromScenario({ automation: AUTOMATION }), none);
+  assert.deepEqual(chainFromScenario(null), none);
+  assert.deepEqual(chainFromScenario({ chain: { excluded: "automation.c", included: "automation.x", upstream: "yes", configs: [] } }), none);
+  assert.deepEqual(chainFromScenario({ chain: { excluded: ["automation.c", 3], configs: { "automation.b": CFG_B, "automation.d": "text" } } }), { ...none, excluded: ["automation.c"], configs: { "automation.b": CFG_B } });
 });

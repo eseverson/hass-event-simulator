@@ -770,7 +770,8 @@ export function buildScenario({ automation, start, end, tracks, busEvents = [], 
 // ---- interacting automations: what the chain replays (#53) -------------------
 
 /* The `event_simulator/chain` message: the automations that interact with `entityId` in the window. */
-export function chainMessage(entityId, start, end, { configs = {}, exclude = [] } = {}) {
+/* `include` (automations added by hand) and `upstream` (take in the root's ancestors) go out only when used, so a chain using neither asks exactly as before. */
+export function chainMessage(entityId, start, end, { configs = {}, exclude = [], include = [], upstream = false } = {}) {
   return {
     type: "event_simulator/chain",
     entity_id: entityId,
@@ -778,6 +779,8 @@ export function chainMessage(entityId, start, end, { configs = {}, exclude = [] 
     end: new Date(end).toISOString(),
     ...(Object.keys(configs).length ? { configs } : {}),
     ...(exclude.length ? { exclude: [...exclude] } : {}),
+    ...(include.length ? { include: [...include] } : {}),
+    ...(upstream === true ? { upstream: true } : {}),
   };
 }
 
@@ -953,6 +956,15 @@ export function memberOptions(chain, memberEdits, cfgFor, exclude = []) {
     .map((a) => ({ entity_id: a.entity_id, alias: a.alias || a.entity_id, edited: !!memberEdits?.has?.(a.entity_id), selected: a.entity_id === inEditor }));
 }
 
+/* The Chain section's "Add automation" picker: [{entity_id, alias}] for each of `automations` (the panel's automation list) that is not a member of `chain`, sorted by alias then entity id. Dropped ones (`exclude`) are offered too, since adding one puts it back. */
+export function addOptions(automations, chain, exclude = []) {
+  const members = chainMembers(chain);
+  return asList(automations)
+    .filter((a) => a?.entity_id && !members.has(a.entity_id))
+    .map((a) => ({ entity_id: a.entity_id, alias: a.alias || a.entity_id }))
+    .sort((x, y) => x.alias.localeCompare(y.alias) || x.entity_id.localeCompare(y.entity_id));
+}
+
 /* What a track is in the replay: "simulated" (a helper the chain writes, run in the sandbox),
  * "stale" (`stale`, a Set or list, has it: see chainStale, a chain automation reads it and its
  * history came from automations being changed) or "replayed" (its recorded history, as it happened). */
@@ -963,10 +975,22 @@ export function trackBadge(entityId, chain, stale = null) {
 }
 
 /* Why a member is in the chain, as the end of a sentence about it, naming the member it
- * links from by its alias in `chain`. */
+ * links from by its alias in `chain`. An added member is "added by you"; an upstream one's
+ * reasons are links out of it (`read_by` is the member it feeds), said as "feeds <alias>: <link>". */
 export function reasonText(reason, chain) {
+  const aliasOf = (id) => (chain?.automations || []).find((a) => a.entity_id === id)?.alias || id;
+  if (reason?.kind === "added") return "added by you";
+  if (reason?.read_by) {
+    const link = {
+      reads: `writes ${reason.entity_id}`,
+      event: `fires ${reason.event_type} events`,
+      timer_event: `runs ${reason.entity_id}, whose ${reason.event_type} it listens for`,
+      calls: "turns it on or off, or triggers it",
+    }[reason.kind];
+    return `feeds ${aliasOf(reason.read_by)}: ${link ?? "is linked to it"}`;
+  }
   const by = reason?.written_by;
-  const who = (chain?.automations || []).find((a) => a.entity_id === by)?.alias || by || "another automation";
+  const who = (by && aliasOf(by)) || "another automation";
   switch (reason?.kind) {
     case "reads":
       return `reads ${reason.entity_id}, which ${who} writes`;
@@ -1775,6 +1799,8 @@ const AUTO_RUN_KEY = "event_simulator.auto_run";
 export const AUTO_SUGGEST_KEY = "event_simulator.auto_suggest";
 // The Chain switch (#53): replay the automations the selected one sets off with it. Written with writeAutoRunPref.
 export const CHAIN_MODE_KEY = "event_simulator.chain";
+// The Chain section's upstream checkbox: also replay the automations that feed the selected one. Written with writeAutoRunPref.
+export const UPSTREAM_KEY = "event_simulator.chain_upstream";
 
 /* The debounce after a replay that took `last.duration` ms for a `last.size` byte request.
  * A slow replay of a big scenario (days of a chatty sensor) waits about as long as that
@@ -1799,6 +1825,15 @@ export function readAutoRunPref(storage = globalThis.localStorage, key = AUTO_RU
 export function readChainPref(storage = globalThis.localStorage) {
   try {
     return storage?.getItem(CHAIN_MODE_KEY) === "on";
+  } catch {
+    return false;
+  }
+}
+
+/* The remembered upstream checkbox, off by default like Chain. Storage that is missing or throws leaves it off. */
+export function readUpstreamPref(storage = globalThis.localStorage) {
+  try {
+    return storage?.getItem(UPSTREAM_KEY) === "on";
   } catch {
     return false;
   }
@@ -2560,10 +2595,13 @@ export function scenarioPayload({ name, entityId, automation, start, end, tracks
   // Without their origins (#53): the store refuses them, and a load adopts the recorded ones back.
   const bus_events = (lanes || []).flatMap((l) => [...(l.shift?.before ?? []), ...l.events, ...(l.shift?.after ?? [])].map(withoutOrigin)).sort((a, b) => parseTime(a.at) - parseTime(b.at));
   const lane_shifts = Object.fromEntries((lanes || []).filter((l) => trackOffset(l)).map((l) => [l.id, { offset: trackOffset(l) }]));
-  // The chain (#53), given only with Chain on: the members dropped from it (always, if none, so a scenario saved with Chain on loads with it on) and the other members' edits (the selected automation's is `automation`), when there are any.
+  // The chain (#53), given only with Chain on: the members dropped from it (always, if none, so a scenario saved with Chain on loads with it on), the automations added by hand and the upstream checkbox when used, and the other members' edits (the selected automation's is `automation`), when there are any.
   const excluded = asList(chain?.excluded);
+  const included = asList(chain?.included);
   const configs = isObject(chain?.configs) ? chain.configs : {};
-  const savedChain = isObject(chain) ? { excluded: [...excluded], ...(Object.keys(configs).length ? { configs } : {}) } : null;
+  const savedChain = isObject(chain)
+    ? { excluded: [...excluded], ...(included.length ? { included: [...included] } : {}), ...(chain.upstream === true ? { upstream: true } : {}), ...(Object.keys(configs).length ? { configs } : {}) }
+    : null;
   return {
     name: String(name ?? "").trim(),
     automation_entity_id: entityId || null,
@@ -2626,13 +2664,14 @@ export function helpersFromScenario(scenario) {
   return asList(scenario?.helpers).map(helperView).filter(Boolean);
 }
 
-/* A saved scenario's chain (#53): {excluded, configs}, the members dropped from it and each other
- * member's edited config; none for one saved without (the root alone, or before chains). */
+/* A saved scenario's chain (#53): {excluded, included, upstream, configs}, the members dropped from it,
+ * the automations added by hand, whether it takes in the upstream ones, and each other member's edited
+ * config; none for one saved without (the root alone, or before chains). */
 export function chainFromScenario(scenario) {
   const raw = isObject(scenario?.chain) ? scenario.chain : {};
-  const excluded = Array.isArray(raw.excluded) ? raw.excluded.filter((id) => typeof id === "string") : [];
+  const ids = (list) => (Array.isArray(list) ? list.filter((id) => typeof id === "string") : []);
   const configs = Object.fromEntries(Object.entries(isObject(raw.configs) ? raw.configs : {}).filter(([, config]) => isObject(config)));
-  return { excluded, configs };
+  return { excluded: ids(raw.excluded), included: ids(raw.included), upstream: raw.upstream === true, configs };
 }
 
 /* The tracks a saved scenario describes: [{entity_id, initial, events}] in its
