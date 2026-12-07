@@ -26,7 +26,7 @@
 - Limits: `MAX_AUTOMATIONS = 25` per chain, `history.MAX_ENTITIES = 50` per track load, `history.MAX_WINDOW` (7 days) per replay, `runner.MAX_CONCURRENT` slots, 300 s per replay.
 - Run pairing tolerance before/after: 1 s. Accuracy-check pairing tolerance: 5 s.
 - Prose in code comments, docs and commit bodies is never hard-wrapped (commit bodies wrap at 120). American English. Conventional Commits with scope (`engine`, `history`, `chain`, `websocket`, `store`, `panel`, `docs`).
-- Run Python tests with `.venv/bin/python -m pytest`; panel tests with `node --test tests/panel/`.
+- Run Python tests with `.venv/bin/python -m pytest`; panel tests with `node --test tests/panel/*.test.mjs`.
 
 ## Review Focus
 
@@ -342,7 +342,7 @@ async def test_chain_warns_on_script_in_chain(hass):
 - [ ] **Step 1: Write the failing tests** (`node:test`, as in `tests/panel/autorun.test.mjs`): `isRecreated` for each origin kind (member own trigger in window → true; before window → false; `own_trigger: false` from outside → false; `called_by` member → true; user → false; none on timer idle → true; none on input_boolean → false); `splitSimulatedInputs` leaves replayed tracks untouched; `filterRecreatedBusEvents` drops `timer.finished` of `timer.hall_occupancy` only; `buildChainScenario` for A/B/C and for a plain chain of one (deep-equals `buildScenario`).
 - [ ] **Step 2: Run** `node --test tests/panel/chain.test.mjs` — Expected: FAIL (missing exports).
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `node --test tests/panel/` — Expected: PASS.
+- [ ] **Step 4: Run** `node --test tests/panel/*.test.mjs` — Expected: PASS.
 - [ ] **Step 5: Commit** `feat(panel): build interacting scenarios from a chain`.
 
 ---
@@ -366,7 +366,7 @@ async def test_chain_warns_on_script_in_chain(hass):
 - [ ] **Step 1: Write the failing tests:** pairing within 1 s and not at 1.5 s; different `trigger.idx` never pairs; `diffReplays` marks a run moved 5 min as `lost` + `added`; changed outcome; changed call data; `accuracyCheck` counts dropped/condition-failed baseline runs as not started; `helperDivergence` on identical tracks is `[]`; `staleEntities` ignores a driven entity no member reads.
 - [ ] **Step 2: Run** `node --test tests/panel/compare.test.mjs` — Expected: FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `node --test tests/panel/` — Expected: PASS.
+- [ ] **Step 4: Run** `node --test tests/panel/*.test.mjs` — Expected: PASS.
 - [ ] **Step 5: Commit** `feat(panel): compare before and after replays and check the baseline`.
 
 ---
@@ -384,9 +384,9 @@ Behavior (spec §5):
 - An automation the replay reports `loaded: false` is dropped from the chain (re-request with `exclude`) with a notice naming it and its error.
 
 - [ ] **Step 1: Write failing tests** for `trackBadge` and any other pure helper introduced.
-- [ ] **Step 2: Run** `node --test tests/panel/` — Expected: new tests FAIL.
+- [ ] **Step 2: Run** `node --test tests/panel/*.test.mjs` — Expected: new tests FAIL.
 - [ ] **Step 3: Implement** the UI.
-- [ ] **Step 4: Run** `node --test tests/panel/` — Expected: PASS. Then verify in a real Home Assistant with the `run` skill: an A/B/C setup shows a chain of three with reasons, a simulated badge on the boolean and timer, and dropping B removes it and its reason.
+- [ ] **Step 4: Run** `node --test tests/panel/*.test.mjs` — Expected: PASS. Then verify in a real Home Assistant with the `run` skill: an A/B/C setup shows a chain of three with reasons, a simulated badge on the boolean and timer, and dropping B removes it and its reason.
 - [ ] **Step 5: Commit** `feat(panel): show the chain and mark simulated tracks`.
 
 ---
@@ -405,9 +405,9 @@ Behavior (spec §4–§6):
 - Saving: `scenarioPayload` gains `chain` (`{excluded, configs}`, only when non-empty); a new `chainFromScenario(scenario)` next to `helpersFromScenario` returns `{excluded: [], configs: {}}` for a scenario without one, and the load path restores root, exclusions and member edits from it.
 
 - [ ] **Step 1: Write failing tests:** a role-aware scheduling test in `autorun.test.mjs` (an after edit does not cancel the in-flight baseline), `scenarioPayload`/restore round-trip of `chain` in `scenarios.test.mjs`.
-- [ ] **Step 2: Run** `node --test tests/panel/` — Expected: new tests FAIL.
+- [ ] **Step 2: Run** `node --test tests/panel/*.test.mjs` — Expected: new tests FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `node --test tests/panel/` — Expected: PASS. Verify with the `run` skill: edit A's timer to 15 min; B and C rows show lost runs at 10 min and added runs at 15 min; the accuracy line reports a match on the unedited timeline; reloading a saved scenario restores the edit.
+- [ ] **Step 4: Run** `node --test tests/panel/*.test.mjs` — Expected: PASS. Verify with the `run` skill: edit A's timer to 15 min; B and C rows show lost runs at 10 min and added runs at 15 min; the accuracy line reports a match on the unedited timeline; reloading a saved scenario restores the edit.
 - [ ] **Step 5: Commit** `feat(panel): replay before and after an edit and show what changed`.
 
 ---
@@ -419,5 +419,5 @@ Behavior (spec §4–§6):
 - Create: `docs/issue-1-reply.md` (draft reply to GitHub issue #1 for the user to post: what shipped, how it differs from the proposal and why, what is deferred)
 
 - [ ] **Step 1: Write** the README section and the draft reply.
-- [ ] **Step 2: Run** the full suites: `.venv/bin/python -m pytest -q` and `node --test tests/panel/` — Expected: PASS.
+- [ ] **Step 2: Run** the full suites: `.venv/bin/python -m pytest -q` and `node --test tests/panel/*.test.mjs` — Expected: PASS.
 - [ ] **Step 3: Commit** `docs(readme): explain replaying chains of automations`; comment the Forgejo issue with the commit list and close it.
