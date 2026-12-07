@@ -2549,11 +2549,10 @@ export function scenarioPayload({ name, entityId, automation, start, end, tracks
   // Without their origins (#53): the store refuses them, and a load adopts the recorded ones back.
   const bus_events = (lanes || []).flatMap((l) => [...(l.shift?.before ?? []), ...l.events, ...(l.shift?.after ?? [])].map(withoutOrigin)).sort((a, b) => parseTime(a.at) - parseTime(b.at));
   const lane_shifts = Object.fromEntries((lanes || []).filter((l) => trackOffset(l)).map((l) => [l.id, { offset: trackOffset(l) }]));
-  // The chain (#53): the members dropped from it and the other members' edits (the selected
-  // automation's is `automation`), each only when there is one.
+  // The chain (#53), given only with Chain on: the members dropped from it (always, if none, so a scenario saved with Chain on loads with it on) and the other members' edits (the selected automation's is `automation`), when there are any.
   const excluded = asList(chain?.excluded);
   const configs = isObject(chain?.configs) ? chain.configs : {};
-  const savedChain = { ...(excluded.length ? { excluded: [...excluded] } : {}), ...(Object.keys(configs).length ? { configs } : {}) };
+  const savedChain = isObject(chain) ? { excluded: [...excluded], ...(Object.keys(configs).length ? { configs } : {}) } : null;
   return {
     name: String(name ?? "").trim(),
     automation_entity_id: entityId || null,
@@ -2573,7 +2572,7 @@ export function scenarioPayload({ name, entityId, automation, start, end, tracks
     ...(savedHelpers(helpers).length ? { helpers: savedHelpers(helpers) } : {}),
     ...(bus_events.length ? { bus_events } : {}),
     ...(Object.keys(lane_shifts).length ? { lane_shifts } : {}),
-    ...(Object.keys(savedChain).length ? { chain: savedChain } : {}),
+    ...(savedChain ? { chain: savedChain } : {}),
   };
 }
 
@@ -5984,7 +5983,7 @@ class EventSimulatorPanel extends Base {
     // The chain as saved (#53): its dropped members and the other members' edits, which the first
     // chain request is asked with; one saved without is the selected automation alone.
     const savedChain = chainFromScenario(record);
-    // One that kept a chain (drops or other members' edits) replays it: Chain goes on, and stays on. One without leaves the switch as it is.
+    // One saved with Chain on (it has a chain field, if only `{excluded: []}`) replays its chain: Chain goes on, and stays on. One without leaves the switch as it is.
     if (isObject(record.chain)) {
       this._chainOn = true;
       writeAutoRunPref(true, globalThis.localStorage, CHAIN_MODE_KEY);

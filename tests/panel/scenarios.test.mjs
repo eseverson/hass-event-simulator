@@ -310,15 +310,17 @@ test("a loaded shifted lane is parked again", () => {
 
 const CFG_B = { alias: "B", triggers: [{ trigger: "event", event_type: "timer.finished" }], actions: [{ action: "light.turn_off", target: { entity_id: "light.hall" } }] };
 
-test("the save payload keeps the chain's dropped members and member edits, only when there are any", () => {
+test("the save payload keeps the chain's dropped members and member edits, and a chain field whenever Chain is on", () => {
   const plain = { name: "Hall", entityId: "automation.a", automation: AUTOMATION, ...WIN, tracks: panelTracks() };
-  assert.equal("chain" in scenarioPayload(plain), false);
-  assert.equal("chain" in scenarioPayload({ ...plain, chain: { excluded: [], configs: {} } }), false);
+  assert.equal("chain" in scenarioPayload(plain), false, "Chain off: no chain field");
+  const on = scenarioPayload({ ...plain, chain: { excluded: [], configs: {} } });
+  assert.deepEqual(on.chain, { excluded: [] }, "Chain on with nothing dropped or edited still marks the scenario as a chain one, so loading it turns Chain on");
   const edited = scenarioPayload({ ...plain, chain: { excluded: [], configs: { "automation.b": CFG_B } } });
-  assert.deepEqual(edited.chain, { configs: { "automation.b": CFG_B } });
+  assert.deepEqual(edited.chain, { excluded: [], configs: { "automation.b": CFG_B } });
   const dropped = scenarioPayload({ ...plain, chain: { excluded: ["automation.c"], configs: {} } });
   assert.deepEqual(dropped.chain, { excluded: ["automation.c"] });
-  assert.notEqual(scenarioFingerprint(edited), scenarioFingerprint(scenarioPayload(plain)), "an edit to a member is an unsaved change");
+  assert.notEqual(scenarioFingerprint(edited), scenarioFingerprint(on), "an edit to a member is an unsaved change");
+  assert.notEqual(scenarioFingerprint(on), scenarioFingerprint(scenarioPayload(plain)), "and so is switching Chain");
   assert.equal(saveMessage(edited).chain, edited.chain);
 });
 
