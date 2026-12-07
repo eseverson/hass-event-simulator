@@ -252,3 +252,52 @@ test("turning Chain off collapses the shown chain result at once to the selected
   assert.equal(p._selectedRun, 0, "the selected run was B's");
   dispose(p);
 });
+
+test("the page keeps its height until every hold on it is released, so a card drawn anew cannot clamp the scroll (browser glitch 1)", () => {
+  const p = panel();
+  const page = { style: {}, offsetHeight: 2000 };
+  p.shadowRoot.querySelector = (sel) => (sel === ".page" ? page : null);
+  const first = p._holdPage();
+  assert.equal(page.style.minHeight, "2000px");
+  page.offsetHeight = 2400; // grew meanwhile
+  const second = p._holdPage();
+  assert.equal(page.style.minHeight, "2400px", "the tallest height holds");
+  first();
+  first();
+  assert.equal(page.style.minHeight, "2400px", "still held by the other, a release counting once");
+  second();
+  assert.equal(page.style.minHeight, "");
+  dispose(p);
+});
+
+test("picking a member in the editor's picker leaves the picker where it was on screen: no scrollIntoView, no scrolling focus, a shift scrolled back (browser glitch 1)", async () => {
+  const p = panel();
+  p._chainOn = true;
+  let intoView = 0;
+  const tops = [400, 250]; // before the card is drawn anew, and after it has rendered
+  const pick = { getBoundingClientRect: () => ({ top: tops.length > 1 ? tops.shift() : tops[0] }), focus: (opts) => (pick.focused = opts) };
+  p.shadowRoot.getElementById = (id) => (id === "cfg-member-pick" ? pick : id === "config" ? { scrollIntoView: () => intoView++ } : null);
+  let settled;
+  p._renderConfig = () => {
+    p.counts.renderConfig++;
+    p._cfgSettled = new Promise((resolve) => (settled = resolve));
+  };
+  const scrolled = [];
+  globalThis.scrollBy = (x, y) => scrolled.push([x, y]);
+  try {
+    const done = p._pickMember("automation.a");
+    assert.equal(p._cfgFor, null, "the root is in the editor");
+    assert.deepEqual(pick.focused, { preventScroll: true });
+    assert.deepEqual(scrolled, [], "nothing is scrolled before the card has rendered");
+    settled();
+    await done;
+    assert.equal(intoView, 0, "the picker does not scroll the editor into view");
+    assert.deepEqual(scrolled, [[0, -150]], "the picker is scrolled back to where it was");
+  } finally {
+    delete globalThis.scrollBy;
+  }
+  // From the chain list, Edit still scrolls the editor into view.
+  p._editMember("automation.b");
+  assert.equal(intoView, 1);
+  dispose(p);
+});

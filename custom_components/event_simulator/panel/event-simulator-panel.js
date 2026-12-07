@@ -3705,7 +3705,8 @@ class EventSimulatorPanel extends Base {
     this._thumbDrag = null; // scroll bar thumb drag in progress
     this._evDrag = null; // event drag in progress: {entity_id, index, preview, ...}
     this._frame = 0;
-    this._heldRender = 0;
+    this._pageHolds = 0; // _holdPage holds not yet released
+    this._cfgSettled = null; // the config card last drawn has rendered (see _renderConfig)
     this._rendered = false;
     // Timeline editing.
     this._sel = null; // {entity_id, index}: the event being edited, index -1 = initial state
@@ -4669,6 +4670,18 @@ class EventSimulatorPanel extends Base {
     if (scroll) this.shadowRoot.getElementById("config")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
   }
 
+  /* The config editor's picker (#53): the member goes into the editor, and the picker stays where it was on screen. The card is drawn anew (the page height is held while it renders, see _renderConfig); a shift left once it has rendered is scrolled back, and the picker keeps the keyboard without scrolling to it. */
+  async _pickMember(entityId) {
+    const top = this.shadowRoot.getElementById("cfg-member-pick")?.getBoundingClientRect?.().top;
+    this._editMember(entityId, { scroll: false });
+    const pick = this.shadowRoot.getElementById("cfg-member-pick");
+    pick?.focus?.({ preventScroll: true });
+    await this._cfgSettled;
+    if (pick?.isConnected === false) return;
+    const now = pick?.getBoundingClientRect?.().top;
+    if (top != null && now != null && Math.abs(now - top) >= 1) globalThis.scrollBy?.(0, now - top);
+  }
+
   /* Drop a member from the chain (its recorded changes then replay as they happened), or bring
    * a dropped one back. */
   _dropMember(entityId) {
@@ -5386,6 +5399,8 @@ class EventSimulatorPanel extends Base {
         : this._yamlState === "loading"
           ? "Loading the YAML editor…"
           : "JSON (Home Assistant's YAML editor could not be loaded here, so the config is shown as JSON, which is also valid YAML)";
+    // The card is drawn anew and has no height until it renders: hold the page meanwhile (see _holdPage).
+    const release = this._holdPage();
     host.innerHTML = `
       <ha-card>
         <div class="card-content">
@@ -5440,6 +5455,7 @@ class EventSimulatorPanel extends Base {
     }
     this._updateConfigStatus();
     this._updateConfigDiff();
+    this._cfgSettled = this._configSettled().finally(release);
   }
 
   /* The saved automation's config as the editor would show it: dumped by a detached
@@ -6149,15 +6165,12 @@ class EventSimulatorPanel extends Base {
     // microtask later; the layout reads below would see the page collapse meanwhile and the
     // browser would clamp a scrolled page back toward the top. Hold the height until then.
     const page = this.shadowRoot.querySelector(".page");
-    page.style.minHeight = `${page.offsetHeight}px`;
+    const release = this._holdPage();
     root.innerHTML = this._html();
     this.shadowRoot.getElementById("detail").innerHTML = this._detailCard();
-    const held = ++this._heldRender;
     Promise.all([...page.querySelectorAll("ha-card")].map((card) => card.updateComplete))
       .catch(() => {})
-      .then(() => {
-        if (held === this._heldRender) page.style.minHeight = "";
-      });
+      .then(release);
     // Suggest mode has no automation to edit; the config card keeps its editor, hidden.
     this.shadowRoot.getElementById("config").hidden = this._mode === "suggest";
     const add = root.querySelector("#add-track");
@@ -6194,6 +6207,31 @@ class EventSimulatorPanel extends Base {
     // The config card is drawn apart, but its member picker follows drops and edits made out here.
     this._updateMemberPick();
     this._syncReady();
+  }
+
+  /* Keep the page at least as tall as it is now until the returned release is called, and until every other hold is released too: a card drawn anew has no height until it renders, and the browser would clamp a scrolled page back toward the top meanwhile. */
+  _holdPage() {
+    const page = this.shadowRoot.querySelector(".page");
+    if (!page) return () => {};
+    // Measured with any hold in force, so overlapping holds keep the tallest height.
+    page.style.minHeight = `${page.offsetHeight}px`;
+    this._pageHolds++;
+    let held = true;
+    return () => {
+      if (!held) return;
+      held = false;
+      if (--this._pageHolds === 0) page.style.minHeight = "";
+    };
+  }
+
+  /* The config card just drawn and its editor have rendered: its ha-card's slot, the YAML editor and the CodeMirror view its ha-code-editor builds after its own first update, then a frame for layout. */
+  async _configSettled() {
+    const card = this.shadowRoot.getElementById("config")?.querySelector?.("ha-card");
+    const editor = this._cfgEl;
+    await Promise.all([card?.updateComplete, editor?.updateComplete]).catch(() => {});
+    await Promise.resolve(editor?.shadowRoot?.querySelector?.("ha-code-editor")?.updateComplete).catch(() => {});
+    const frame = globalThis.requestAnimationFrame ?? ((fn) => setTimeout(fn, 16));
+    for (let i = 0; i < 2; i++) await new Promise((resolve) => frame(resolve));
   }
 
   _focusedField() {
@@ -8846,11 +8884,7 @@ class EventSimulatorPanel extends Base {
     if (id === "automation") this._selectAutomation(ev.target.value);
     else if (id === "auto-run") this._setAutoRun(ev.target.checked);
     else if (id === "chain-mode") this._setChainOn(ev.target.checked);
-    else if (id === "cfg-member-pick") {
-      this._editMember(ev.target.value, { scroll: false });
-      // The card is drawn anew for the member: the keyboard stays on its picker.
-      this.shadowRoot.getElementById("cfg-member-pick")?.focus({ preventScroll: true });
-    }
+    else if (id === "cfg-member-pick") this._pickMember(ev.target.value);
     else if (id === "ln-kind" && this._laneSel) this._keepLaneDraft();
     else if (id === "auto-suggest") this._setAutoSuggest(ev.target.checked);
     else if (id === "sg-kind-cond") this._setKindFilter({ conditions: ev.target.checked });
