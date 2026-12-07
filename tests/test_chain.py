@@ -455,6 +455,44 @@ async def test_chain_does_not_take_a_running_timer_duration_for_a_changed_settin
     assert result["warnings"] == []
 
 
+async def timer_call(hass: HomeAssistant, service: str, **data: Any) -> None:
+    await hass.services.async_call("timer", service, {"entity_id": "timer.t", **data}, blocking=True)
+
+
+async def test_chain_takes_a_running_timer_duration_from_its_idle_start_state(hass: HomeAssistant, freezer: FrozenDateTimeFactory, start: datetime):
+    """Ruling R14: the timer now holds on the 30 minutes `timer.start` asked for (paused, so no timer lingers after the test); it was idle at the window start, which shows its configured 5 minutes."""
+    a = automation("a", [on("binary_sensor.door")], [{"action": "timer.start", "target": {"entity_id": "timer.t"}}])
+    await setup(hass, [a], timer={"t": {"duration": 300}})
+    end = start + timedelta(hours=1)
+    freezer.move_to(end + timedelta(minutes=1))
+    await timer_call(hass, "start", duration="00:30:00")
+    await timer_call(hass, "pause")
+    await async_wait_recording_done(hass)
+
+    result = await async_get_chain(hass, "automation.a", start, end)
+
+    assert hass.states.get("timer.t").attributes["duration"] == "0:30:00"
+    assert result["simulated"][0]["config"]["duration"] == "0:05:00"
+    assert result["warnings"] == []
+
+
+async def test_chain_warns_when_a_running_timer_duration_cannot_be_read(hass: HomeAssistant, freezer: FrozenDateTimeFactory, start: datetime):
+    """Ruling R14: on the 30 minutes `timer.start` asked for since before the window, the timer never showed its configured duration: the live one is used, with a warning."""
+    a = automation("a", [on("binary_sensor.door")], [{"action": "timer.start", "target": {"entity_id": "timer.t"}}])
+    await setup(hass, [a], timer={"t": {"duration": 300}})
+    await timer_call(hass, "start", duration="00:30:00")
+    await timer_call(hass, "pause")
+    end = start + timedelta(hours=1)
+    freezer.move_to(end + timedelta(minutes=1))
+    await async_wait_recording_done(hass)
+
+    result = await async_get_chain(hass, "automation.a", start, end)
+
+    assert result["simulated"][0]["config"]["duration"] == "0:30:00"
+    assert codes(result) == ["helper_config_uncertain"]
+    assert "timer.t" in result["warnings"][0]["message"]
+
+
 async def test_chain_edited_config_brings_in_new_readers(hass: HomeAssistant):
     """The edit makes A write input_boolean.new: its reader D joins. A draft config with no live automation takes part too."""
     a = automation("a", [on("binary_sensor.door")], [turn_on("input_boolean.old")])

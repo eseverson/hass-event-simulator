@@ -184,7 +184,7 @@ async def async_get_chain(
 ) -> dict[str, Any]:
     """The chain an edit to `root` sets off over [start, end), and what a replay of it simulates (spec §2): `{automations, simulated, driven, live_runs, warnings}`.
 
-    `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times). Writes are counted from runs whose actions started in the window or up to `RUN_LOOKBACK` before it, and only where they fall in the window; `live_runs` holds only the runs that started in it. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, and one whose settings differ from its window-start state gets `helper_config_changed`.
+    `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times). Writes are counted from runs whose actions started in the window or up to `RUN_LOOKBACK` before it, and only where they fall in the window; `live_runs` holds only the runs that started in it. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, one whose settings differ from its window-start state gets `helper_config_changed`, and a running timer whose configured duration cannot be read gets `helper_config_uncertain` (see `_async_simulated`).
     """
     start, end = dt_util.as_utc(start), dt_util.as_utc(end)
     check_window(start, end)
@@ -267,7 +267,10 @@ async def async_get_chain(
 
 
 async def _async_simulated(hass: HomeAssistant, members: list[str], nodes: Mapping[str, Node], start: datetime) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """The helpers the members write, each with its config from its live state and the members that write it, in entity id order; and the warnings about them."""
+    """The helpers the members write, each with its config from its live state and the members that write it, in entity id order; and the warnings about them.
+
+    A timer that is not idle shows the duration of its current run, which `timer.start` can set, rather than its configured one (ruling R14): its `duration` then comes from its window-start state when that was idle, and otherwise stays the live one with a `helper_config_uncertain` warning.
+    """
     writers: dict[str, list[str]] = {}
     for member in members:
         for entity_id in sorted(nodes[member].writes.entities):
@@ -291,7 +294,20 @@ async def _async_simulated(hass: HomeAssistant, members: list[str], nodes: Mappi
     for at in range(0, len(ids), MAX_ENTITIES):
         at_start |= (await async_get_timeline(hass, ids[at : at + MAX_ENTITIES], start, start + _INSTANT))["initial_states"]
     for item in simulated:
-        if (recorded := at_start.get(item["entity_id"])) is None or (state := hass.states.get(item["entity_id"])) is None:
+        recorded = at_start.get(item["entity_id"])
+        if (state := hass.states.get(item["entity_id"])) is None:
+            continue
+        if item["domain"] == "timer" and state.state != "idle":
+            if recorded is not None and recorded["state"] == "idle" and "duration" in recorded["attributes"]:
+                item["config"]["duration"] = recorded["attributes"]["duration"]
+            else:
+                warnings.append(
+                    _warning(
+                        "helper_config_uncertain",
+                        f"{item['entity_id']} is {state.state}, so its configured duration could not be read; the replay uses {item['config']['duration']}, the duration of its current run",
+                    )
+                )
+        if recorded is None:
             continue
         before = _settings(item["domain"], recorded["state"], recorded["attributes"])
         now = _settings(item["domain"], state.state, state.attributes)
