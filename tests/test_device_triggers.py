@@ -126,7 +126,9 @@ async def test_a_running_gateway_reads_the_live_device(hass: HomeAssistant, butt
     from homeassistant.components.zha import helpers as zha_helpers  # noqa: PLC0415
 
     live = SimpleNamespace(ieee=EUI64.convert(IEEE), device_automation_triggers={(SHORT, "button_2"): {"endpoint_id": 2, "command": SHORT}})
-    monkeypatch.setattr(zha_helpers, "get_zha_gateway_proxy", lambda _hass: SimpleNamespace(device_proxies={EUI64.convert(IEEE): SimpleNamespace(device=live)}))
+    # `config_entry`: from 2026.11 `async_get_zha_device_proxy` checks the identifier against the gateway entry's ZHA group devices first.
+    gateway = SimpleNamespace(config_entry=SimpleNamespace(entry_id="gateway"), device_proxies={EUI64.convert(IEEE): SimpleNamespace(device=live)})
+    monkeypatch.setattr(zha_helpers, "get_zha_gateway_proxy", lambda _hass: gateway)
     assert await device_triggers.async_export(hass, automation(button.id, SHORT)) == {
         "zha": {button.id: {"ieee": IEEE, "triggers": [{"type": SHORT, "subtype": "button_2", "data": {"endpoint_id": 2, "command": SHORT}}]}}
     }

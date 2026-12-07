@@ -7,6 +7,7 @@ import voluptuous as vol
 
 from homeassistant.components.automation.config import async_validate_config_item
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.event_simulator.suggest.model import (
     Candidate,
@@ -229,7 +230,7 @@ async def test_rendered_automation_passes_home_assistant_validation(hass: HomeAs
     assert len(validated["triggers"]) == 14
     assert len(validated["conditions"]) == 5
 
-    # The check has teeth: a broken trigger is reported.
+    # The check has teeth: a broken trigger is reported (from 2026.12 as a `ValidationErrors`, a `HomeAssistantError` collecting every error, instead of the first `vol.Invalid`).
     broken = {**config, "triggers": [{"trigger": "numeric_state", "entity_id": "sensor.h"}]}
-    with pytest.raises(vol.Invalid):
+    with pytest.raises((vol.Invalid, HomeAssistantError)):
         await async_validate_config_item(hass, "broken", broken)
