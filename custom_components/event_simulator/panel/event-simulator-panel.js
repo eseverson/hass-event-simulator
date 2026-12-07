@@ -3268,6 +3268,7 @@ const LABELS_H = 30;
 const LONG_PRESS_MS = 450; // a touch held this long on the labels row starts a brush
 const SCROLL_MIN_THUMB = 28; // px
 const DISCRETE_H = 24;
+const GHOST_H = 8; // a simulated helper's recorded history, under its sandbox states (#53)
 const NUMERIC_H = 56;
 const RESULTS_H = 38;
 const HINTS_H = 26;
@@ -3401,6 +3402,26 @@ class EventSimulatorPanel extends Base {
     this._cfgError = null;
     this._cfgMarks = null; // configLineMarks of the editor's text, while it differs
     this._savedText = null; // {config, yaml, text}: _savedConfigText's cache
+    // Interacting automations (#53): the chain of automations an edit to the selected one sets
+    // off (event_simulator/chain), or that one alone (loneChain) where there is none to ask
+    // for. `_members` has what event_simulator/automation says of each other member ({config,
+    // referenced_entities}: its live config and what its tracks are for), `_memberEdits` their
+    // edits ({config, text}; the selected automation's is `_cfgDraft`), and `_cfgFor` the
+    // member in the config editor (null: the selected automation).
+    this._chain = null;
+    this._chainBusy = false; // a chain request in flight or due: replays wait for it
+    this._chainError = null;
+    this._chainSeq = 0;
+    this._chainTimer = null;
+    this._chainWanted = new Set(); // the track entities the last chain asked for
+    this._chainExclude = []; // members dropped from the chain
+    this._chainEdits = 0; // bumped on every member edit, for the replay's fingerprint
+    this._chainBaseline = false; // a scenario just loaded: its saved state is taken again once the chain's tracks are in
+    this._members = new Map();
+    this._memberEdits = new Map();
+    this._cfgFor = null;
+    this._resultChain = null; // the chain the shown result replayed
+    this._historyLoads = new Set(); // history loads in flight: {token}
     // Saved scenarios. `_scenario` is the one loaded or last saved ({scenario_id, name});
     // `_savedPrint` the scenarioFingerprint of the panel state it was saved or loaded as.
     this._scenarios = null; // summaries from scenarios/list, once loaded
@@ -3554,6 +3575,7 @@ class EventSimulatorPanel extends Base {
     this._hass.connection?.addEventListener?.("ready", () => {
       if (this._scheduler.running) this._scheduler.change();
       if (this._suggestScheduler.running) this._suggestScheduler.change();
+      if (this._chainBusy || this._chainError) this._scheduleChain();
     });
     this._loading = "Loading automations…";
     this._render();
@@ -3582,6 +3604,7 @@ class EventSimulatorPanel extends Base {
       this._replayHelpers = [];
       this._cfgDraft = null;
       this._cfgError = null;
+      this._resetChain();
       this._clearResult();
       this._renderConfig();
       return this._render();
@@ -3589,6 +3612,7 @@ class EventSimulatorPanel extends Base {
     this._entityId = entityId;
     this._automation = null;
     this._replayHelpers = [];
+    this._resetChain();
     this._tracks = [];
     this._pendingLanes = null;
     this._deviceLanes = { lanes: [], unsupported: [] };
@@ -3619,6 +3643,8 @@ class EventSimulatorPanel extends Base {
       }
       this._tracks = ids.map((entity_id) => ({ entity_id, initial: null, events: [] }));
       this._refreshDeviceLanes();
+      // The chain is asked for while the history loads; its tracks join when it is in.
+      this._scheduleChain();
       await this._loadHistory();
     } catch (e) {
       if (token !== this._requestToken) return;
@@ -3632,6 +3658,7 @@ class EventSimulatorPanel extends Base {
    * has none yet, keeping the tracks, their edits and the labels already there. */
   async _seedFromAutomation(entityId) {
     this._entityId = entityId;
+    this._resetChain();
     this._clearResult();
     this._cfgDraft = null;
     this._cfgError = null;
@@ -3682,10 +3709,14 @@ class EventSimulatorPanel extends Base {
     const token = this._requestToken;
     const ids = entityIds || this._tracks.map((t) => t.entity_id);
     this._error = null;
+    // The chain's tracks may load while others still do (#53): the last load of a request clears `_loading`.
+    const pending = () => [...this._historyLoads].some((l) => l.token === token);
     if (!ids.length) {
-      this._loading = null;
+      if (!pending()) this._loading = null;
       return this._render();
     }
+    const load = { token };
+    this._historyLoads.add(load);
     this._loading = `Loading history for ${ids.length} ${ids.length === 1 ? "entity" : "entities"}…`;
     this._render();
     try {
@@ -3710,8 +3741,10 @@ class EventSimulatorPanel extends Base {
         delete track.shift;
         this._prepareTrack(track);
       }
+    } finally {
+      this._historyLoads.delete(load);
     }
-    this._loading = null;
+    if (!pending()) this._loading = null;
     this._render();
   }
 
@@ -3723,7 +3756,7 @@ class EventSimulatorPanel extends Base {
     // event type is a template, for every type.
     let types = null;
     if (this._mode === "replay") {
-      const config = this._configOrNull();
+      const config = this._triggerConfig();
       if (eventTriggerTypes(config) !== null) types = laneTypes(this._deviceLanes.lanes, eventTriggerFilters(config));
     }
     const key = `${start}-${end}-${types ? types.join(",") : "*"}`;
@@ -3738,7 +3771,7 @@ class EventSimulatorPanel extends Base {
       return this._scheduleTimeline();
     }
     try {
-      const found = await this._hass.callWS(busEventsMessage(start, end, types));
+      const found = await this._hass.callWS(busEventsMessage(start, end, types, { origins: true }));
       if (this._busKey !== key) return;
       this._busEvents = found.bus_events || [];
       this._busDropped = found.dropped_event_types || [];
@@ -3759,10 +3792,19 @@ class EventSimulatorPanel extends Base {
     }
   }
 
+  /* The config whose triggers decide the lanes, the bus events loaded and the calendars: the
+   * run config, or with a chain of several the triggers of all of them (#53). */
+  _triggerConfig() {
+    const chain = this._chainRoot() ? this._chain : null;
+    if (!chain || chain.automations.length < 2) return this._configOrNull();
+    const configs = this._runConfigs(chain);
+    return chainTriggerConfig(chain.automations.map((a) => configs[a.entity_id]));
+  }
+
   /* Fetch the device lanes again when the run config's device triggers changed, then the bus
    * events their types need. */
   async _refreshDeviceLanes() {
-    const config = this._configOrNull();
+    const config = this._triggerConfig();
     const key = this._automation ? deviceTriggerKey(config) : "";
     if (key === this._deviceKey) {
       // The event triggers may have changed (their filters, their types).
@@ -3807,17 +3849,19 @@ class EventSimulatorPanel extends Base {
   _rebuildLanes() {
     if (this._mode !== "replay") return;
     const { start, end } = this._window;
-    const fresh = buildLanes({ deviceLanes: this._deviceLanes.lanes, filters: laneFilters(this._configOrNull(), this._busEvents), busEvents: this._busEvents, start, end });
+    const fresh = buildLanes({ deviceLanes: this._deviceLanes.lanes, filters: laneFilters(this._triggerConfig(), this._busEvents), busEvents: this._busEvents, start, end });
     const key = `${start}-${end}`;
     if (this._pendingLanes) {
       if (this._pendingLanes.key !== key) this._pendingLanes = null;
-      else if (!this._busReady || !this._deviceReady) return;
+      // The chain's members may have lanes of their own: wait for it too (#53).
+      else if (!this._busReady || !this._deviceReady || this._chainBusy) return;
       else {
         this._lanes = restoreLanes(fresh, this._pendingLanes.saved, { start, end });
         for (const lane of this._lanes) lane.edited = timelineEdited(lane, lane.recorded);
         this._pendingLanes = null;
         this._lanesKey = key;
         this._savedPrint = this._fingerprint();
+        this._settleBaseline();
         return this._markStale();
       }
     }
@@ -3827,6 +3871,7 @@ class EventSimulatorPanel extends Base {
     this._lanes = lanes;
     const sel = this._laneSel && this._lane(this._laneSel.lane_id);
     if (this._laneSel && (!sel || this._laneSel.index >= sel.events.length)) this._laneSel = null;
+    this._settleBaseline();
     this._markStale();
   }
 
@@ -3838,13 +3883,7 @@ class EventSimulatorPanel extends Base {
    * automation's calendar triggers read, in Suggest mode the calendar tracks. */
   _calendarIds() {
     if (this._mode === "suggest") return this._tracks.map((t) => t.entity_id).filter((id) => id.startsWith("calendar."));
-    let config = null;
-    try {
-      config = this._runConfig();
-    } catch {
-      config = null;
-    }
-    return [...calendarTriggerEntities(config)];
+    return [...calendarTriggerEntities(this._triggerConfig())];
   }
 
   /* Their events around the window, once per window and set of calendars; a backend without
@@ -3877,6 +3916,8 @@ class EventSimulatorPanel extends Base {
       entity_ids: ids,
       start: new Date(this._window.start).toISOString(),
       end: new Date(this._window.end).toISOString(),
+      // Who made each change (#53): a replay of a chain leaves out what the chain makes itself.
+      origins: true,
     });
     const byEntity = new Map(ids.map((id) => [id, []]));
     for (const ev of timeline.events || []) byEntity.get(ev.entity_id)?.push(ev);
@@ -3929,6 +3970,8 @@ class EventSimulatorPanel extends Base {
     }
     this._clearEdits();
     this._requestToken++;
+    // What the chain's runs wrote, and what its helpers were at the start, are the window's own.
+    this._scheduleChain();
     if (this._hasTimeline()) this._loadHistory();
     else this._render();
   }
@@ -3989,6 +4032,7 @@ class EventSimulatorPanel extends Base {
         this._setWindow(end - MAX_WINDOW, end, "7d");
         this._notice = [`Replay windows are at most ${MAX_WINDOW / DAY} days, so the window is now the last ${MAX_WINDOW / DAY} days of the Suggest one.`, this._notice].filter(Boolean).join(" ");
       }
+      if (!this._chain && !this._chainBusy) this._scheduleChain();
     }
     this._render();
   }
@@ -4020,6 +4064,222 @@ class EventSimulatorPanel extends Base {
     if (this._sel?.entity_id === entityId) this._select(null);
     this._markStale();
     this._render();
+  }
+
+  // ---- the chain (#53) --------------------------------------------------------
+  //
+  // The selected automation is the root; event_simulator/chain finds the automations it sets
+  // off over the window and the helpers they write, which an interacting replay runs for real.
+  // It is asked again when the window, a config or the dropped members change.
+
+  /* The automation a chain grows from: the selected one, in Replay mode, when it is a real one
+   * on this instance (not a suggestion, nor one a loaded scenario names that is gone). */
+  _chainRoot() {
+    if (this._mode !== "replay" || !this._automation || this._automation.suggested || !this._entityId) return null;
+    if (this._automations && !this._automations.some((a) => a.entity_id === this._entityId)) return null;
+    return this._entityId;
+  }
+
+  /* Another automation (or none): forget the chain, its dropped members and their edits. */
+  _resetChain() {
+    clearTimeout(this._chainTimer);
+    this._chainSeq++;
+    this._chain = null;
+    this._chainBusy = false;
+    this._chainError = null;
+    this._chainWanted = new Set();
+    this._chainExclude = [];
+    this._chainEdits++;
+    this._chainBaseline = false;
+    this._members = new Map();
+    this._memberEdits = new Map();
+    if (this._cfgFor) {
+      this._cfgFor = null;
+      this._cfgError = null;
+    }
+  }
+
+  /* Ask for the chain (again) after `delay` ms; replays wait until it is in. */
+  _scheduleChain(delay = 0) {
+    clearTimeout(this._chainTimer);
+    const seq = ++this._chainSeq;
+    if (!this._chainRoot()) {
+      this._chainBusy = false;
+      return;
+    }
+    this._chainBusy = true;
+    if (delay) this._chainTimer = setTimeout(() => this._fetchChain(seq), delay);
+    else this._fetchChain(seq);
+  }
+
+  async _fetchChain(seq) {
+    const root = this._chainRoot();
+    if (!root || seq !== this._chainSeq) return;
+    const { start, end } = this._window;
+    let chain = null;
+    let error = null;
+    try {
+      chain = await this._hass.callWS(chainMessage(root, start, end, { configs: this._editedConfigs(), exclude: this._chainExclude }));
+      if (!Array.isArray(chain?.automations) || !chain.automations.length) throw new Error("The answer named no automations.");
+      // What each new member references (its tracks) and its live config, once per member.
+      const fresh = chain.automations.map((a) => a.entity_id).filter((id) => id !== root && !this._members.has(id));
+      const found = await Promise.all(fresh.map((id) => this._hass.callWS({ type: "event_simulator/automation", entity_id: id }).catch(() => null)));
+      if (seq !== this._chainSeq) return;
+      fresh.forEach((id, i) => {
+        const member = chain.automations.find((a) => a.entity_id === id);
+        this._members.set(id, found[i] || { config: member.edited ? null : member.config, referenced_entities: [] });
+      });
+    } catch (e) {
+      chain = null;
+      error = e;
+    }
+    if (seq !== this._chainSeq) return;
+    this._chainBusy = false;
+    if (chain) {
+      this._chain = { ...chain, simulated: chain.simulated || [], driven: chain.driven || [], live_runs: chain.live_runs || {}, warnings: chain.warnings || [] };
+      this._chainError = null;
+    } else {
+      // A backend without the command (an old one behind a cached panel) replays as before, silently.
+      this._chain = loneChain(root, this._savedConfig(), this._aliasOf(root));
+      this._chainError = error?.code === "unknown_command" ? null : `Could not work out which automations this one sets off (${error?.message || error}), so it replays alone, with nothing simulated.`;
+    }
+    // The member in the config editor may have left the chain: the editor goes back to the root.
+    if (this._cfgFor && !this._chain.automations.some((a) => a.entity_id === this._cfgFor)) {
+      this._cfgFor = null;
+      this._cfgError = null;
+      this._renderConfig();
+    }
+    this._updateConfigStatus();
+    this._syncChainTracks();
+    this._refreshDeviceLanes();
+    this._loadCalendars();
+    this._markStale();
+    this._settleBaseline();
+    this._render();
+  }
+
+  /* The tracks for what the chain reads and simulates (chainTrackIds): the ones it newly needs
+   * are added and loaded; the ones it added and needs no more go, unless edited. A track
+   * removed by hand stays away while the chain still wants it. */
+  _syncChainTracks() {
+    const chain = this._chain;
+    const referenced = new Map([...this._members].map(([id, m]) => [id, m?.referenced_entities || []]));
+    const { ids, total } = chainTrackIds(this._automation?.referenced_entities || [], chain, referenced, MAX_ENTITIES);
+    const wanted = new Set(ids);
+    const before = this._chainWanted;
+    this._chainWanted = wanted;
+    const gone = this._tracks.filter((t) => t.fromChain && !wanted.has(t.entity_id) && !t.edited);
+    if (gone.length) {
+      this._tracks = this._tracks.filter((t) => !gone.includes(t));
+      if (this._sel && !this._track(this._sel.entity_id)) this._select(null);
+    }
+    const have = new Set(this._tracks.map((t) => t.entity_id));
+    const fresh = ids.filter((id) => !have.has(id) && !before.has(id));
+    const add = fresh.slice(0, Math.max(0, MAX_ENTITIES - this._tracks.length));
+    if (total > ids.length || add.length < fresh.length) {
+      const n = chain.automations.length;
+      const who = n === 1 ? "This automation references" : `This chain's ${n} automations reference`;
+      this._notice = `${who} ${total} entities, counting the helpers ${n === 1 ? "it writes" : "they write"}; only ${MAX_ENTITIES} tracks fit, so ${this._aliasOf(this._entityId)}'s own entities came first, then the simulated helpers.`;
+    }
+    for (const id of add) this._tracks.push({ entity_id: id, initial: null, events: [], fromChain: true });
+    if (gone.length || add.length) this._markStale();
+    if (add.length) this._loadHistory(add).then(() => this._settleBaseline());
+  }
+
+  /* A scenario just loaded: once the chain's tracks and the lanes are in, what is on screen is
+   * the scenario as saved (one saved before chains gets the chain's tracks from the recorder). */
+  _settleBaseline() {
+    if (!this._chainBaseline || this._chainBusy || this._loading || this._pendingLanes || !this._busReady || !this._deviceReady) return;
+    this._chainBaseline = false;
+    this._savedPrint = this._fingerprint();
+    this._updateDirty();
+  }
+
+  /* The edited configs the chain is asked about: the selected automation's and the members'. */
+  _editedConfigs() {
+    const configs = Object.fromEntries([...this._memberEdits].map(([id, edit]) => [id, edit.config]));
+    if (this._cfgDraft && this._entityId) configs[this._entityId] = this._cfgDraft;
+    return configs;
+  }
+
+  /* The chain a replay runs: the one asked for, else the selected automation alone. */
+  _replayChain() {
+    if (this._chain && this._chainRoot()) return this._chain;
+    return loneChain(this._entityId || "automation.event_simulator_replay", this._runConfig());
+  }
+
+  /* The chain when its replay is interacting (more than the root, or helpers to simulate), else
+   * null: a plain replay sends every recorded change, as before chains. */
+  _interactingChain() {
+    if (this._mode !== "replay") return null;
+    const chain = this._replayChain();
+    return chain.automations.length > 1 || chain.simulated.length ? chain : null;
+  }
+
+  /* Every member's config as a replay runs it: its edit, else its live config. */
+  _runConfigs(chain) {
+    const root = chain.automations[0]?.entity_id;
+    return Object.fromEntries(
+      chain.automations.map((a) => [a.entity_id, a.entity_id === root ? this._runConfig() : (this._memberEdits.get(a.entity_id)?.config ?? this._memberLive(a.entity_id))])
+    );
+  }
+
+  /* A member's config as it is in Home Assistant. */
+  _memberLive(entityId) {
+    if (entityId === this._entityId) return this._savedConfig();
+    return this._members.get(entityId)?.config ?? this._chain?.automations.find((a) => a.entity_id === entityId)?.config ?? {};
+  }
+
+  _aliasOf(entityId) {
+    return (
+      this._chain?.automations.find((a) => a.entity_id === entityId)?.alias ||
+      (this._automations || []).find((a) => a.entity_id === entityId)?.alias ||
+      (entityId === this._entityId ? this._automation?.config?.alias : null) ||
+      entityId
+    );
+  }
+
+  /* Open a member in the config editor; not while the config there does not parse. */
+  _editMember(entityId) {
+    if (this._cfgError) return;
+    const target = entityId === this._entityId ? null : entityId;
+    if (target !== this._cfgFor) {
+      this._cfgFor = target;
+      this._renderConfig();
+    }
+    this._render();
+    this.shadowRoot.getElementById("config")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+  }
+
+  /* Drop a member from the chain (its recorded changes then replay as they happened), or bring
+   * a dropped one back. */
+  _dropMember(entityId) {
+    if (!entityId || entityId === this._entityId || this._chainExclude.includes(entityId)) return;
+    this._chainExclude = [...this._chainExclude, entityId];
+    this._scheduleChain();
+    this._render();
+  }
+
+  _restoreMember(entityId) {
+    this._chainExclude = this._chainExclude.filter((id) => id !== entityId);
+    this._scheduleChain();
+    this._render();
+  }
+
+  /* Members a replay could not load (`loaded: false`): each but the root is dropped from the
+   * chain, so its recorded changes come back as inputs, and the notice says why; the root's
+   * refusal is the run's error. */
+  _onRefused(refused, chain) {
+    const root = chain.automations[0]?.entity_id;
+    const own = refused.find((r) => r.entity_id === root);
+    if (own) this._runError = describeRunError(own.error || { message: `The sandbox could not load ${root}.` });
+    const others = refused.filter((r) => r.entity_id !== root && !this._chainExclude.includes(r.entity_id));
+    if (!others.length || root !== this._chainRoot()) return;
+    this._chainExclude = [...this._chainExclude, ...others.map((r) => r.entity_id)];
+    this._notice = others
+      .map((r) => `${r.alias || r.entity_id} (${r.entity_id}) was dropped from the chain: the sandbox could not load it (${r.error?.message || r.error?.code || "no reason given"}). What it changed now replays as recorded.`)
+      .join(" ");
+    this._scheduleChain();
   }
 
   // ---- timeline edits -------------------------------------------------------
@@ -4543,7 +4803,10 @@ class EventSimulatorPanel extends Base {
     const real = this._automation && !this._automation.suggested;
     if (real) {
       this._cfgDraft = stableStringify(config) === stableStringify(this._automation.config) ? null : config;
+      this._cfgFor = null;
     } else {
+      // A suggestion is no automation of this instance: it replays alone.
+      this._resetChain();
       this._automation = { config, referenced_entities: this._tracks.map((t) => t.entity_id), suggested: rank };
       this._cfgDraft = null;
     }
@@ -4551,6 +4814,8 @@ class EventSimulatorPanel extends Base {
     this._labelSel = null;
     this._hintSel = null;
     this._setMode("replay");
+    // The edit may set off other automations than the saved one did.
+    if (real) this._scheduleChain();
     const cut = this._notice;
     this._renderConfig();
     this._clearResult();
@@ -4611,34 +4876,63 @@ class EventSimulatorPanel extends Base {
     return this._cfgDraft ?? this._savedConfig();
   }
 
+  /* The automation in the config editor (#53: the selected one, or a member of its chain):
+   * its config as saved, as a replay runs it, and whether that is an edit. */
+  _editorSaved() {
+    return this._cfgFor ? this._memberLive(this._cfgFor) : this._savedConfig();
+  }
+
+  _editorConfig() {
+    return this._cfgFor ? (this._memberEdits.get(this._cfgFor)?.config ?? this._editorSaved()) : this._runConfig();
+  }
+
+  _editorEdited() {
+    return this._cfgFor ? this._memberEdits.has(this._cfgFor) : this._cfgDraft !== null;
+  }
+
   _onConfigValue(value, valid, error) {
-    const before = [this._cfgDraft !== null, !!this._cfgError];
+    const before = [this._editorEdited(), !!this._cfgError];
     if (!valid) {
       this._cfgError = error || "The YAML does not parse.";
     } else {
       const check = checkAutomationConfig(value);
       this._cfgError = check.ok ? null : check.error;
-      if (check.ok) this._cfgDraft = stableStringify(value) === stableStringify(this._savedConfig()) ? null : value;
+      if (check.ok) {
+        const same = stableStringify(value) === stableStringify(this._editorSaved());
+        if (!this._cfgFor) this._cfgDraft = same ? null : value;
+        else {
+          if (same) this._memberEdits.delete(this._cfgFor);
+          else this._memberEdits.set(this._cfgFor, { config: value, text: this._configText() });
+          this._chainEdits++;
+        }
+      }
     }
     this._markStale();
     // An edit may name other calendars (its own key: one read per set of calendars), other
-    // device triggers or event types (#48).
+    // device triggers or event types (#48), and set off other automations (#53).
     this._loadCalendars();
-    if (valid && !this._cfgError) this._refreshDeviceLanes();
+    if (valid && !this._cfgError) {
+      this._refreshDeviceLanes();
+      this._scheduleChain(AUTO_RUN_DELAY);
+    }
     this._updateConfigStatus();
     this._updateConfigDiff();
     this._updateDirty();
     // Run's enabled state and hint live in the main area; redraw it only on a change of state.
-    if (before[0] !== (this._cfgDraft !== null) || before[1] !== !!this._cfgError) this._render();
+    if (before[0] !== this._editorEdited() || before[1] !== !!this._cfgError) this._render();
     else this._syncReady();
   }
 
   _revertConfig() {
-    this._cfgDraft = null;
+    if (this._cfgFor) {
+      this._memberEdits.delete(this._cfgFor);
+      this._chainEdits++;
+    } else this._cfgDraft = null;
     this._cfgError = null;
     this._renderConfig();
     this._markStale();
     this._refreshDeviceLanes();
+    this._scheduleChain();
     this._render();
   }
 
@@ -4663,16 +4957,17 @@ class EventSimulatorPanel extends Base {
       <ha-card>
         <div class="card-content">
           <div class="cfg-head">
-            <h2>Automation config</h2>
+            <h2 id="cfg-title">Automation config</h2>
             <span id="cfg-badge"></span>
           </div>
+          <div class="muted small cfg-member" id="cfg-member" hidden></div>
           <div class="alert info"><div><strong>For what-ifs only.</strong> Edits here change what the simulator runs and nothing else. They are never saved to Home Assistant; the real automation stays as it is.</div></div>
           <div class="muted small cfg-mode">${esc(mode)}</div>
           <div id="cfg-editor"><div id="cfg-marks" aria-hidden="true"></div></div>
           <div id="cfg-error" class="err small" hidden></div>
           <div id="cfg-diff"></div>
           <div class="cfg-actions">
-            <button data-action="cfg-revert" id="cfg-revert">${this._automation.suggested ? `Revert to suggestion #${esc(this._automation.suggested)}` : "Revert to saved automation"}</button>
+            <button data-action="cfg-revert" id="cfg-revert">${this._automation.suggested && !this._cfgFor ? `Revert to suggestion #${esc(this._automation.suggested)}` : "Revert to saved automation"}</button>
             <span class="muted small" id="cfg-status"></span>
           </div>
         </div>
@@ -4681,7 +4976,7 @@ class EventSimulatorPanel extends Base {
     if (this._yamlState === "ready") {
       const el = document.createElement("ha-yaml-editor");
       el.hass = this._hass;
-      el.defaultValue = this._runConfig();
+      el.defaultValue = this._editorConfig();
       el.addEventListener("value-changed", (ev) => {
         ev.stopPropagation();
         this._onConfigValue(ev.detail?.value, ev.detail?.isValid !== false, ev.detail?.errorMsg);
@@ -4694,7 +4989,8 @@ class EventSimulatorPanel extends Base {
       el.id = "cfg-text";
       el.className = "mono cfg-text";
       el.spellcheck = false;
-      el.value = JSON.stringify(this._runConfig(), null, 2);
+      // A member's edit comes back as typed (#53).
+      el.value = (this._cfgFor && this._memberEdits.get(this._cfgFor)?.text) || JSON.stringify(this._editorConfig(), null, 2);
       el.rows = Math.min(30, Math.max(8, el.value.split("\n").length + 1));
       el.addEventListener("input", () => {
         let value;
@@ -4716,7 +5012,7 @@ class EventSimulatorPanel extends Base {
    * ha-yaml-editor (the same js-yaml dump and schema the visible one used for its text),
    * or as the fallback textarea's JSON. Cached per config. */
   _savedConfigText() {
-    const saved = this._savedConfig();
+    const saved = this._editorSaved();
     const yaml = this._yamlState === "ready";
     if (this._savedText?.config === saved && this._savedText.yaml === yaml) return this._savedText.text;
     let text = null;
@@ -4784,7 +5080,7 @@ class EventSimulatorPanel extends Base {
     const host = this.shadowRoot.getElementById("cfg-diff");
     if (!host) return;
     const text = this._configText();
-    const differs = this._cfgDraft !== null || !!this._cfgError;
+    const differs = this._editorEdited() || !!this._cfgError;
     const savedText = this._savedConfigText();
     const marks = differs && text !== null ? configLineMarks(savedText, text) : null;
     this._cfgMarks = marks;
@@ -4853,9 +5149,20 @@ class EventSimulatorPanel extends Base {
     const root = this.shadowRoot;
     const badge = root.getElementById("cfg-badge");
     if (!badge) return;
-    const edited = this._cfgDraft !== null;
+    // With a chain of several, the card names the member it edits (#53); the chain comes and
+    // goes while the editor stays, so this is set here rather than drawn with it.
+    const named = (this._chain?.automations.length ?? 0) > 1 && this._chainRoot();
+    root.getElementById("cfg-title").textContent = named ? `Automation config: ${this._aliasOf(this._cfgFor ?? this._entityId)}` : "Automation config";
+    const member = root.getElementById("cfg-member");
+    member.hidden = !named;
+    member.textContent = !named
+      ? ""
+      : this._cfgFor
+        ? `${this._cfgFor}, a member of the chain. An edit here changes what the replay runs for it, and the chain is worked out again with it.`
+        : `${this._entityId}, the automation you picked. Edit the others from the chain above.`;
+    const edited = this._editorEdited();
     badge.className = `chip ${this._cfgError ? "fail" : edited ? "edited" : "none"}`;
-    const suggested = this._automation?.suggested;
+    const suggested = !this._cfgFor && this._automation?.suggested;
     badge.textContent = this._cfgError ? "invalid" : edited ? "edited" : suggested ? `suggestion #${suggested}` : "as saved";
     const error = root.getElementById("cfg-error");
     error.hidden = !this._cfgError;
@@ -4874,6 +5181,7 @@ class EventSimulatorPanel extends Base {
    * anything in flight, and replay afresh once the new inputs have loaded. */
   _clearResult() {
     this._result = null;
+    this._resultChain = null;
     this._runError = null;
     this._selectedRun = null;
     this._resultStale = false;
@@ -4891,7 +5199,7 @@ class EventSimulatorPanel extends Base {
 
   /* Whether a replay can start now: an automation, no load pending, a config that parses. */
   _syncReady() {
-    this._scheduler.setReady(this._mode === "replay" && !!this._automation && !this._loading && !this._cfgError);
+    this._scheduler.setReady(this._mode === "replay" && !!this._automation && !this._loading && !this._cfgError && !this._chainBusy);
     this._suggestScheduler.setReady(this._mode === "suggest" && this._canSuggest());
   }
 
@@ -4915,9 +5223,21 @@ class EventSimulatorPanel extends Base {
       this._renderSoon();
       return null;
     }
-    const message = simulateSubscribeMessage(
-      buildScenario({ automation: this._runConfig(), start: this._window.start, end: this._window.end, tracks: this._tracks, busEvents: this._busEvents, calendars: this._calendars, helpers: this._replayHelpers, lanes: this._lanes })
-    );
+    // The chain with its members' configs as edited (#53), under the baseline role; a chain of
+    // the root alone is exactly the single-automation scenario.
+    const chain = this._replayChain();
+    const scenario = buildChainScenario({
+      chain,
+      configs: this._runConfigs(chain),
+      start: this._window.start,
+      end: this._window.end,
+      tracks: this._tracks,
+      busEvents: this._busEvents,
+      calendars: this._calendars,
+      helpers: this._replayHelpers,
+      lanes: this._lanes,
+    });
+    const message = simulateSubscribeMessage(scenario, "baseline");
     const size = messageBytes(message);
     const tooLarge = messageSizeError(message, size);
     if (tooLarge) {
@@ -4925,7 +5245,7 @@ class EventSimulatorPanel extends Base {
       this._renderSoon();
       return null;
     }
-    const replay = { seq, print, unsub: null, done: false };
+    const replay = { seq, print, unsub: null, done: false, chain };
     this._replay = replay;
     this._hass.connection
       .subscribeMessage((event) => this._onReplayEvent(replay, event), message, { resubscribe: false })
@@ -4967,8 +5287,11 @@ class EventSimulatorPanel extends Base {
     } else if (outcome.kind === "result") {
       const selected = this._selectedRun;
       this._result = normalizeResult(outcome.result);
+      this._resultChain = replay.chain;
       this._runError = null;
       this._resultPrint = replay.print;
+      const refused = refusedMembers(outcome.result, replay.chain);
+      if (refused.length) this._onRefused(refused, replay.chain);
       this._resultStale = this._scheduler.dirty || this._replayPrint() !== replay.print;
       // Keep the run being inspected across replays when it is still there.
       const runs = this._result.runs;
@@ -5024,14 +5347,18 @@ class EventSimulatorPanel extends Base {
   }
 
   _prints() {
-    const parts = [this._entityId, this._window.start, this._window.end, this._labels, this._mode, this._tolerance, this._replayHelpers, ...this._tracks.flatMap((t) => [t.entity_id, t.initial, t.events, t.shift]), ...this._lanes.flatMap((l) => [l.id, l.events])];
+    const parts = [this._entityId, this._window.start, this._window.end, this._labels, this._mode, this._tolerance, this._replayHelpers, this._chain, this._chainEdits, ...this._tracks.flatMap((t) => [t.entity_id, t.initial, t.events, t.shift]), ...this._lanes.flatMap((l) => [l.id, l.events])];
     const c = this._printCache;
     if (!c || c.parts.length !== parts.length || c.parts.some((x, i) => x !== parts[i]) || c.config !== this._runConfig()) {
       const payload = this._payload();
       const { labels, suggest_options, ...replay } = payload;
       // What the lanes send (#48) is part of what a replay depends on.
       const bus = this._lanes.flatMap((l) => l.events.map(stripMarks));
-      this._printCache = { parts, config: this._runConfig(), full: scenarioFingerprint(payload), replay: scenarioFingerprint({ ...replay, helpers: scenarioHelpers(this._replayHelpers), bus }) };
+      // So is the chain (#53): who is in it, what it simulates, and each member's config.
+      const chain = this._replayChain();
+      const configs = this._runConfigs(chain);
+      const members = chain.automations.map((a) => [a.entity_id, configs[a.entity_id]]);
+      this._printCache = { parts, config: this._runConfig(), full: scenarioFingerprint(payload), replay: scenarioFingerprint({ ...replay, helpers: scenarioHelpers(this._replayHelpers), bus, chain: { members, simulated: chain.simulated } }) };
     }
     return this._printCache;
   }
@@ -5162,6 +5489,7 @@ class EventSimulatorPanel extends Base {
     this._clearResult();
     this._clearEdits();
     this._resetSuggest();
+    this._resetChain();
     // Saved from Suggest mode (it has options) or not; labels load either way.
     this._mode = isObject(record.suggest_options) ? "suggest" : "replay";
     this._labels = labelsFromScenario(record.labels);
@@ -5214,6 +5542,9 @@ class EventSimulatorPanel extends Base {
       return out;
     });
     this._savedPrint = this._fingerprint();
+    // The chain (#53): what it adds is taken into the saved state once it is in (_settleBaseline).
+    this._chainBaseline = !!this._chainRoot();
+    this._scheduleChain();
     // The lanes (#48): device lanes for the loaded config, its window's bus events, then the
     // saved lane edits on top (see _rebuildLanes).
     // A scenario saved before lanes existed has none: its lanes come from the recorder, and the
@@ -5224,6 +5555,7 @@ class EventSimulatorPanel extends Base {
     this._scBusy = false;
     this._scInfo = `Loaded “${record.name}”.`;
     this._notice = notices.join(" ") || null;
+    this._settleBaseline();
     this._render();
   }
 
@@ -5414,6 +5746,7 @@ class EventSimulatorPanel extends Base {
             <div class="segmented">${presets}</div>
             ${this._clock.foreign ? `<span class="muted small zone-note" title="Settings › Profile › Time zone picks the browser's zone or the server's">Times are ${esc(this._zoneName())}; Home Assistant's zone is ${esc(this._clock.serverTimeZone)}.</span>` : ""}
           </div>
+          ${suggest ? "" : this._chainHtml()}
           ${suggest ? this._suggestRowHtml() : `<div class="run-row">
             <label class="auto-run" title="Replay automatically after each change">
               <input type="checkbox" id="auto-run" ${this._autoRun ? "checked" : ""}> Auto-run
@@ -5427,6 +5760,61 @@ class EventSimulatorPanel extends Base {
           ${this._scenarioHtml()}
         </div>
       </ha-card>`;
+  }
+
+  /* The chain under the automation picker (#53): each member with why it is in, Edit (into the
+   * config editor) and Drop, then the dropped ones with Add back. */
+  _chainHtml() {
+    if (!this._chainRoot()) return "";
+    const chain = this._chain;
+    const busy = this._chainBusy;
+    const spinner = busy ? `<span class="spinner small" aria-label="Updating the chain"></span>` : "";
+    if (!chain) {
+      return `<div class="chain"><div class="chain-wait">${spinner}<span class="muted small">Finding the automations this one sets off…</span></div></div>`;
+    }
+    const members = chain.automations;
+    const n = chain.simulated.length;
+    const who = members.length > 1 ? "they" : "it";
+    const helpers = n === 1 ? `the helper ${who} write${who === "it" ? "s" : ""} runs` : `the ${n} helpers ${who} write${who === "it" ? "s" : ""} run`;
+    let summary;
+    if (members.length > 1) summary = `${members.length} automations${n ? `; ${helpers} in the sandbox` : ""}`;
+    else summary = n ? `Nothing else reacts to it; ${helpers} in the sandbox` : "Nothing else reacts to it and it writes no helpers, so it replays alone";
+    const locked = !!this._cfgError;
+    const inEditor = this._cfgFor ?? this._entityId;
+    const items = members
+      .map((a, i) => {
+        const root = i === 0;
+        const editing = inEditor === a.entity_id;
+        const edited = root ? this._cfgDraft !== null : this._memberEdits.has(a.entity_id);
+        const reasons = root ? `<li>the automation you picked</li>` : a.reasons.map((r) => `<li>${esc(reasonText(r, chain))}</li>`).join("");
+        const editTitle = editing ? "In the config editor below" : locked ? "Fix or revert the config in the editor first" : "Open it in the config editor below";
+        return `<li class="member${editing ? " editing" : ""}">
+            <div class="m-head">
+              <strong>${esc(a.alias || a.entity_id)}</strong>
+              <span class="mono small muted">${esc(a.entity_id)}</span>
+              ${edited ? `<span class="chip edited">edited</span>` : ""}
+              <span class="m-actions">
+                <button data-action="chain-edit" data-entity="${esc(a.entity_id)}" ${editing || locked ? "disabled" : ""} title="${esc(editTitle)}">${editing ? "Editing" : "Edit"}</button>
+                ${root ? "" : `<button data-action="chain-drop" data-entity="${esc(a.entity_id)}" title="Replay without it: what it changed then replays as recorded">Drop</button>`}
+              </span>
+            </div>
+            <ul class="m-reasons small muted">${reasons}</ul>
+          </li>`;
+      })
+      .join("");
+    const simulated = n ? `<div class="small muted chain-sim">Simulated: ${chain.simulated.map((h) => `<span class="mono">${esc(h.entity_id)}</span>`).join(", ")}</div>` : "";
+    const dropped = this._chainExclude.length
+      ? `<div class="small muted chain-dropped">Dropped: ${this._chainExclude
+          .map((id) => `${esc(this._aliasOf(id))} <button class="link" data-action="chain-restore" data-entity="${esc(id)}" title="Put it back in the chain">Add back</button>`)
+          .join(" · ")}</div>`
+      : "";
+    return `<details class="chain" data-key="chain" ${this._openAttr("chain", true)}>
+        <summary><span class="label">Chain</span> <span class="small">${esc(summary)}</span> ${spinner}</summary>
+        ${this._chainError ? `<div class="err small chain-error">${esc(this._chainError)}</div>` : ""}
+        <ol class="chain-list">${items}</ol>
+        ${simulated}
+        ${dropped}
+      </details>`;
   }
 
   /* Suggest mode's row in place of Run: the match tolerance, Auto-suggest, Suggest now and
@@ -5700,6 +6088,7 @@ class EventSimulatorPanel extends Base {
 
   _runHint() {
     if (this._running) return "Replaying the window in the sandbox…";
+    if (this._chainBusy && this._mode === "replay") return "Finding the automations this one sets off…";
     if (!this._autoRun && this._automation && (this._resultStale || !this._result)) {
       if (this._cfgError) return "The edited automation config does not parse; fix it or revert it below.";
       return "Auto-run is off: Run now replays the window with the changes so far.";
@@ -5707,20 +6096,33 @@ class EventSimulatorPanel extends Base {
     if (!this._entityId && !this._automation) return "Pick an automation to load its entities.";
     if (!this._automation) return "";
     if (this._cfgError) return "The edited automation config does not parse; fix it or revert it below.";
-    const events = this._tracks.reduce((n, t) => n + t.events.length, 0);
+    const { start, end } = this._window;
+    // An interacting replay leaves out what the chain makes and fires itself (#53).
+    const interacting = this._interactingChain();
+    const left = interacting ? this._tracks.reduce((n, t) => n + droppedChanges(t, interacting, start).size, 0) : 0;
+    const events = this._tracks.reduce((n, t) => n + t.events.length, 0) - left;
     const edited = this._tracks.filter((t) => t.edited).length;
     const what = [
       edited ? `${edited} edited track${edited === 1 ? "" : "s"}` : "",
       this._cfgDraft ? "the edited automation config" : "",
+      this._memberEdits.size ? `${this._memberEdits.size} edited member${this._memberEdits.size === 1 ? "" : "s"} of the chain` : "",
     ].filter(Boolean);
-    const bus = this._lanes.reduce((n, l) => n + l.events.length, 0);
-    const { start, end } = this._window;
+    const bus = this._lanes.reduce((n, l) => n + (interacting ? l.events.filter((e) => !isRecreatedBusEvent(e, interacting, start)).length : l.events.length), 0);
     const calendarEvents = this._calendarIds().reduce((n, id) => n + calendarLane(this._calendars[id], this._clock.serverTimeZone, start, end).length, 0);
     const fired = [
       bus ? `${bus} recorded event${bus === 1 ? "" : "s"}` : "",
       calendarEvents ? `${calendarEvents} calendar event${calendarEvents === 1 ? "" : "s"}` : "",
     ].filter(Boolean).map((text) => ` and ${text}`).join("");
-    return `Replays ${events} state change${events === 1 ? "" : "s"} on ${this._tracks.length} track${this._tracks.length === 1 ? "" : "s"}${fired}${what.length ? `, with ${what.join(" and ")}` : ""}${this._autoRun ? ", after every change" : ""}. Service calls are recorded, never made.`;
+    const chain = this._replayChain();
+    const members = chain.automations.length;
+    const sim = chain.simulated.length;
+    const calls = sim
+      ? `Calls to ${sim === 1 ? "the simulated helper" : `the ${sim} simulated helpers`}${members > 1 ? " and to the chain's automations" : ""} run in the sandbox; the rest are recorded, never made.`
+      : members > 1
+        ? "Calls to the chain's automations run in the sandbox; the rest are recorded, never made."
+        : "Service calls are recorded, never made.";
+    const own = left ? ` ${left} recorded change${left === 1 ? " the chain makes itself is" : "s the chain makes itself are"} left out.` : "";
+    return `Replays ${members > 1 ? `a chain of ${members} automations against ` : ""}${events} state change${events === 1 ? "" : "s"} on ${this._tracks.length} track${this._tracks.length === 1 ? "" : "s"}${fired}${what.length ? `, with ${what.join(" and ")}` : ""}${this._autoRun ? ", after every change" : ""}.${own} ${calls}`;
   }
 
   _automationOptions() {
@@ -5751,6 +6153,8 @@ class EventSimulatorPanel extends Base {
       this._notice ? `<div class="alert info">${esc(this._notice)}</div>` : "",
       this._loading ? `<div class="alert info"><span class="spinner"></span>${esc(this._loading)}</div>` : "",
       this._mode === "replay" ? this._runErrorHtml() : "",
+      // What working out the chain found (#53): templated targets, scripts, helper settings.
+      this._chainRoot() && this._chain?.warnings.length ? this._warningsHtml(this._chain.warnings.map(normalizeWarning), "working out the chain", "chain-warn") : "",
       this._labelError && !this._labelSel ? `<div class="alert error" role="alert">${esc(this._labelError)}</div>` : "",
     ].join("");
     if (!this._entityId && !this._hasTimeline()) {
@@ -5870,7 +6274,7 @@ class EventSimulatorPanel extends Base {
   }
 
   /* Result warnings, grouped by code, each with the virtual time it happened at. */
-  _warningsHtml(warnings, source = "the replay") {
+  _warningsHtml(warnings, source = "the replay", keyPrefix = "warn") {
     if (!warnings.length) return "";
     const LIMIT = 50;
     const groups = groupWarnings(warnings)
@@ -5880,7 +6284,7 @@ class EventSimulatorPanel extends Base {
           .map((w) => `<li>${w.at != null ? `<span class="mono small w-at">${esc(this._fullTime(w.at))}</span> ` : ""}<span class="w-msg">${esc(localizeTimes(w.message, (t) => this._fullTime(t)))}</span></li>`)
           .join("");
         const more = g.items.length > LIMIT ? `<li class="muted">…and ${g.items.length - LIMIT} more</li>` : "";
-        const key = `warn:${g.code}`;
+        const key = `${keyPrefix}:${g.code}`;
         return `<details class="wgroup" data-key="${esc(key)}" ${this._openAttr(key, g.items.length <= 3)}>
             <summary><span class="w-label">${esc(g.label)}</span> <span class="chip none">${g.items.length}</span></summary>
             <ul>${items}${more}</ul>
@@ -5913,6 +6317,14 @@ class EventSimulatorPanel extends Base {
       : `Change ${sel.index + 1} of ${track.events.length}`;
     const tag = item ? (item.edited ? `<span class="chip edited">edited</span>` : `<span class="chip none">recorded</span>`) : "";
     const addT = this._selT ?? (isInitial ? null : t);
+    // On a simulated helper or a chain member's own track, what the replay does with it (#53).
+    const interacting = this._interactingChain();
+    const simulated = interacting && trackBadge(sel.entity_id, interacting) === "simulated";
+    const left = interacting && !isInitial && droppedChanges(track, interacting, this._window.start).has(sel.index);
+    let note = "";
+    if (left) note = "Left out of the replay: the chain makes this change itself in the sandbox. Editing it does not bring it back; add a change instead.";
+    else if (simulated && isInitial) note = "The helper starts in this state in the sandbox, as Home Assistant restores it.";
+    else if (simulated) note = "Kept: the replay makes this change with the dashboard call that would make it, so the chain reacts to it.";
     return `
       <div class="editor" id="editor">
         <div class="editor-head">
@@ -5921,8 +6333,10 @@ class EventSimulatorPanel extends Base {
           <strong>${esc(name || sel.entity_id)}</strong>
           <span class="muted small">${esc(what)}</span>
           ${tag}
+          ${left ? `<span class="chip none">left out</span>` : ""}
           <button class="icon close" data-action="ed-close" aria-label="Close editor" title="Close (Esc)">×</button>
         </div>
+        ${note ? `<div class="muted small">${esc(note)}</div>` : ""}
         <div class="editor-fields">
           ${isInitial
             ? `<label class="fld"><span class="label">Time</span><span class="mono small fixed">${esc(this._fullTime(t))} (window start)</span></label>`
@@ -5976,7 +6390,12 @@ class EventSimulatorPanel extends Base {
       if (this._suggestion(this._suggestSel)) parts.push(this._firesRow(scale));
     }
     if (this._mode === "replay" && (this._result || this._running)) parts.push(this._resultsRow(scale));
-    if (this._mode === "replay" && this._result) for (const [id, states] of Object.entries(this._result.helperStates || {})) parts.push(this._helperRow(scale, id, states));
+    if (this._mode === "replay" && this._result) {
+      for (const [id, states] of Object.entries(this._result.helperStates || {})) {
+        // A simulated helper with a track is drawn on it (#53).
+        if (!this._simulatedStates(this._track(id))) parts.push(this._helperRow(scale, id, states));
+      }
+    }
     if (this._mode === "suggest") {
       const bus = this._busLaneEvents();
       if (bus.length) parts.push(this._busEventsRow(scale, bus));
@@ -6018,16 +6437,19 @@ class EventSimulatorPanel extends Base {
     const view = laneView(shown, { dropped: this._busDropped });
     const selected = this._laneSel?.lane_id === lane.id ? this._laneSel.index : null;
     const localize = this._hass?.localize?.bind(this._hass);
+    // The events the chain fires itself, which the replay leaves out (#53).
+    const interacting = this._interactingChain();
     let out = this._gridLines(scale, BUS_H);
     for (const m of view.marks) {
       if (m.t < scale.t0 || m.t > scale.t1) continue;
       const x = scale.toX(m.t).toFixed(1);
       const what = lane.kind === "device" ? (m.kind >= 0 ? kindLabel(localize, lane.domain, lane.kinds[m.kind]) : "other") : lane.event_type;
-      const title = [`${what} ${this._clock.full(m.t)}`, m.title].filter(Boolean).join("\n");
       const ev = shown.events[m.index];
+      const leftOut = interacting && ev && isRecreatedBusEvent(ev, interacting, this._window.start);
+      const title = [`${what} ${this._clock.full(m.t)}`, m.title, leftOut ? "Left out: the chain fires this itself in the sandbox" : ""].filter(Boolean).join("\n");
       if (m.index === selected) out += `<rect x="${(scale.toX(m.t) - 5).toFixed(1)}" y="1" width="10" height="${BUS_H - 2}" rx="2" class="lane-sel"/>`;
       if (ev?.edited) out += `<circle cx="${x}" cy="3" r="2.5" class="lane-edited"/>`;
-      out += `<line x1="${x}" x2="${x}" y1="3" y2="${BUS_H - 3}" class="bus-mark lane-mark b${Math.min(Math.max(m.kind, 0), BUS_CLASSES - 1)}${m.used ? " used" : " dim"}" data-index="${m.index}"><title>${esc(title)}</title></line>`;
+      out += `<line x1="${x}" x2="${x}" y1="3" y2="${BUS_H - 3}" class="bus-mark lane-mark b${Math.min(Math.max(m.kind, 0), BUS_CLASSES - 1)}${m.used ? " used" : " dim"}${leftOut ? " left-out" : ""}" data-index="${m.index}"><title>${esc(title)}</title></line>`;
     }
     const n = shown.events.length;
     const used = view.marks.filter((m) => m.used).length;
@@ -6374,9 +6796,27 @@ class EventSimulatorPanel extends Base {
       <rect width="6" height="6" class="missing-bg"/><line x1="0" y1="0" x2="0" y2="6" class="missing-line"/></pattern></defs>`;
   }
 
+  /* The sandbox's states of a simulated helper's track in the shown result (#53), or null. */
+  _simulatedStates(track) {
+    const states = track && this._result?.helperStates?.[track.entity_id];
+    if (!states || this._mode !== "replay") return null;
+    return trackBadge(track.entity_id, this._replayChain()) === "simulated" ? states : null;
+  }
+
+  /* The chain's badge on a track (#53): what the replay does with it. */
+  _badgeHtml(badge) {
+    if (badge === "simulated") return `<span class="chip sim" title="A helper the chain writes: it runs in the sandbox, which draws its states here over the recorded ones (faint, below). Recorded changes the chain makes itself are left out (dashed); the others are kept and made as dashboard calls.">simulated</span>`;
+    if (badge === "stale") return `<span class="chip stale-chip" title="Its recorded history came from the automations being changed">stale</span>`;
+    return `<span class="chip none" title="Its recorded history replays as it happened">replayed</span>`;
+  }
+
   _trackRow(track, scale) {
-    // The automation's own track sets whether it is enabled in the replay, not a raw state.
-    const name = track.entity_id === this._entityId ? "This automation (enabled state)" : this._friendlyName(track.entity_id);
+    // The automation's own track sets whether it is enabled in the replay, not a raw state; so
+    // does each chain member's (#53).
+    // No badges until the first chain is in, so none flips from replayed to simulated.
+    const chain = this._mode === "replay" && !(this._chainBusy && !this._chain) ? this._replayChain() : null;
+    const member = chain?.automations.find((a) => a.entity_id === track.entity_id);
+    const name = track.entity_id === this._entityId ? "This automation (enabled state)" : member ? `${member.alias} (enabled state)` : this._friendlyName(track.entity_id);
     const unit = this._unit(track);
     // While a change mark or the whole track is dragged, the track draws the would-be timeline.
     const preview =
@@ -6393,15 +6833,25 @@ class EventSimulatorPanel extends Base {
     else if (track.range) meta = `min ${track.range.min} · max ${track.range.max}${unit ? ` ${esc(unit)}` : ""}`;
     else meta = `${track.events.length} change${track.events.length === 1 ? "" : "s"}`;
     const editedCount = track.edited ? track.events.filter((e) => e.edited).length + (track.initial?.edited ? 1 : 0) : 0;
-    const height = view.numeric ? NUMERIC_H : DISCRETE_H;
-    const body = view.segments
-      ? `${view.numeric ? this._numericSvg(view, scale) : this._discreteSvg(view, scale)}${this._marksSvg(view, scale, height)}`
-      : "";
+    // A simulated helper draws the sandbox's states, its recorded history faint under them, and
+    // marks the recorded changes the replay leaves out (#53).
+    const sim = this._simulatedStates(track);
+    const interacting = this._interactingChain();
+    const dropped = interacting && view.segments ? droppedChanges(view, interacting, this._window.start) : null;
+    if (dropped?.size) meta += ` · ${dropped.size} made by the chain itself`;
+    if (sim) meta += ` · ${Math.max(0, helperLane(sim, this._window.start, this._window.end).length - 1)} in the sandbox`;
+    const height = view.numeric ? NUMERIC_H : sim ? DISCRETE_H + GHOST_H : DISCRETE_H;
+    let body = "";
+    if (view.segments) {
+      const drawn = sim ? this._simulatedSvg(view, scale, sim) : view.numeric ? this._numericSvg(view, scale) : this._discreteSvg(view, scale);
+      body = `${drawn}${this._marksSvg(view, scale, height, dropped)}`;
+    }
     return `
       <div class="row">
         <div class="track-head">
           <span class="name">${esc(name || track.entity_id)}</span>
           ${name ? `<span class="eid mono">${esc(track.entity_id)}</span>` : ""}
+          ${chain ? this._badgeHtml(trackBadge(track.entity_id, chain)) : ""}
           ${track.edited ? `<span class="chip edited" title="${editedCount} edited item${editedCount === 1 ? "" : "s"}; deleted changes are not counted">edited</span>
             <button class="link" data-action="reset-track" data-entity="${esc(track.entity_id)}" title="Put this track back to its recorded history">Reset</button>` : ""}
           ${this._shiftChip(shifting ? view : track, shifting)}
@@ -6433,7 +6883,7 @@ class EventSimulatorPanel extends Base {
    * color with a flag on top, and an outline around the selected change's span. On a
    * crowded track only edited and selected marks are drawn; dragging still finds the
    * nearest change. */
-  _marksSvg(track, scale, height) {
+  _marksSvg(track, scale, height, dropped = null) {
     const { start, end } = this._window;
     const events = track.events;
     const sel = this._sel?.entity_id === track.entity_id ? this._sel.index : null;
@@ -6459,14 +6909,14 @@ class EventSimulatorPanel extends Base {
       const x = Math.round(scale.toX(parseTime(ev.at)) * 10) / 10;
       if (!ev.edited && !selected && x - lastX < 2) continue;
       lastX = x;
-      out += `<line x1="${x}" x2="${x}" y1="0" y2="${height}" class="ev${ev.edited ? " edited" : ""}${selected ? " sel" : ""}"/>`;
+      out += `<line x1="${x}" x2="${x}" y1="0" y2="${height}" class="ev${ev.edited ? " edited" : ""}${selected ? " sel" : ""}${dropped?.has(i) ? " dropped" : ""}"/>`;
       if (ev.edited) out += `<path d="M${x - 4},0L${x + 4},0L${x},6Z" class="ev-flag"/>`;
       if (selected) out += `<rect x="${x - 4}" y="${height / 2 - 6}" width="8" height="12" rx="3" class="ev-knob"/>`;
     }
     return out;
   }
 
-  _discreteSvg(track, scale) {
+  _discreteSvg(track, scale, { y = 2, h = DISCRETE_H - 4, labels = true } = {}) {
     const hatch = `url(#h-${hashString(track.entity_id)})`;
     let out = "";
     let lastX = -Infinity;
@@ -6479,20 +6929,20 @@ class EventSimulatorPanel extends Base {
       lastX = x1;
       const color = stateColor(seg.state);
       const fill = color ? `fill="${color}" class="seg"` : `fill="${hatch}" class="seg missing"`;
-      out += `<rect x="${x1}" y="2" width="${Math.max(w, 1)}" height="${DISCRETE_H - 4}" rx="2" ${fill}/>`;
+      out += `<rect x="${x1}" y="${y}" width="${Math.max(w, 1)}" height="${h}" rx="2" ${fill}/>`;
       const text = String(seg.state);
       const room = Math.floor((w - 8) / 6.5);
-      if (room >= 3) {
+      if (labels && room >= 3) {
         const shown = text.length <= room ? text : `${text.slice(0, room - 1)}…`;
-        out += `<text x="${x1 + 4}" y="${DISCRETE_H / 2 + 4}" class="seg-label">${esc(shown)}</text>`;
+        out += `<text x="${x1 + 4}" y="${y + h / 2 + 4}" class="seg-label">${esc(shown)}</text>`;
       }
     }
     return out;
   }
 
-  _numericSvg(track, scale) {
+  _numericSvg(track, scale, { range = track.range, line = "line", labels = true } = {}) {
     const hatch = `url(#h-${hashString(track.entity_id)})`;
-    const { min, max } = track.range;
+    const { min, max } = range;
     const pad = 6;
     const span = max - min;
     const toY = (v) => (span === 0 ? NUMERIC_H / 2 : pad + (1 - (v - min) / span) * (NUMERIC_H - 2 * pad));
@@ -6506,10 +6956,26 @@ class EventSimulatorPanel extends Base {
       missing += `<rect x="${x1}" y="0" width="${w}" height="${NUMERIC_H}" fill="${hatch}" class="missing"/>`;
     }
     const d = stepPath(visible, clampX, toY);
+    if (!labels) return `<path d="${d}" class="${line}"/>`;
     return `${missing}
       <text x="4" y="11" class="range-label">${esc(max)}</text>
       <text x="4" y="${NUMERIC_H - 3}" class="range-label">${esc(min)}</text>
-      <path d="${d}" class="line"/>`;
+      <path d="${d}" class="${line}"/>`;
+  }
+
+  /* A simulated helper (#53): the sandbox's states drawn as the track, and the recorded history
+   * as a faint ghost, a strip under them (a dashed line on a numeric one). */
+  _simulatedSvg(track, scale, states) {
+    const { start, end } = this._window;
+    const segments = helperLane(states, start, end).map((b) => ({ from: b.t0, to: b.t1, state: b.state, attributes: {} }));
+    if (track.numeric) {
+      const values = [...segments.map((x) => toNumber(x.state)), track.range?.min, track.range?.max].filter((v) => Number.isFinite(v));
+      const range = values.length ? { min: Math.min(...values), max: Math.max(...values) } : { min: 0, max: 0 };
+      return `${this._numericSvg(track, scale, { range, line: "line ghost", labels: false })}${this._numericSvg({ ...track, segments }, scale, { range })}`;
+    }
+    const shown = this._discreteSvg({ ...track, merged: mergeSegments(segments) }, scale);
+    const ghost = this._discreteSvg(track, scale, { y: DISCRETE_H, h: GHOST_H - 2, labels: false });
+    return `${shown}<g class="ghost">${ghost}</g>`;
   }
 
   _resultsRow(scale) {
@@ -6567,6 +7033,7 @@ class EventSimulatorPanel extends Base {
       return `<ha-card><div class="card-content">${warnings}<div class="empty">${text}</div></div></ha-card>`;
     }
     const pos = result.runs.indexOf(run);
+    const member = this._runMember(run);
     const conditions = conditionResults(run.trace);
     const calls = callsForRun(result.calls, run);
     const condHtml = conditions.length
@@ -6602,6 +7069,7 @@ class EventSimulatorPanel extends Base {
             <span class="chip" style="background:${OUTCOME_STYLE[run.outcome].color};color:var(--text-primary-color, #fff)">${esc(outcomeText(run))}</span>
           </div>
           <dl>
+            ${member ? `<dt>Automation</dt><dd>${esc(member.alias || member.entity_id)} <span class="mono small muted">${esc(member.entity_id)}</span></dd>` : ""}
             <dt>Started</dt><dd class="mono">${esc(this._fullTime(run.started))}</dd>
             <dt>Duration</dt><dd>${run.finished > run.started ? esc(formatDuration(run.finished - run.started)) : "instant"}</dd>
             <dt>Trigger</dt><dd>${esc(describeTrigger(run.trigger)) || `<span class="muted">not reported</span>`}</dd>
@@ -6622,6 +7090,12 @@ class EventSimulatorPanel extends Base {
 
   _fullTime(t) {
     return this._clock.full(t);
+  }
+
+  /* The chain member a run of the shown result belongs to, when that replayed several (#53). */
+  _runMember(run) {
+    const members = this._resultChain?.automations || [];
+    return members.length > 1 && run.automation != null ? members[run.automation] || null : null;
   }
 
   // ---- interaction ----------------------------------------------------------
@@ -7372,15 +7846,23 @@ class EventSimulatorPanel extends Base {
       const unit = track ? this._unit(track) : "";
       const hit = this._trackAt(ev);
       const mark = hit ? this._markHit(hit, ev) : null;
+      // A simulated helper (#53): the sandbox's state as well, and what becomes of a recorded change.
+      const sim = this._simulatedStates(track);
+      const interacting = sim || mark !== null ? this._interactingChain() : null;
       if (mark !== null) {
         overMark = true;
         const change = track.events[mark];
+        const left = interacting && droppedChanges(track, interacting, this._window.start).has(mark);
+        const fate = left ? "left out: the chain makes it itself" : interacting && trackBadge(track.entity_id, interacting) === "simulated" ? "kept as an input" : "";
         html = `<div class="mono small">${esc(this._fullTime(parseTime(change.at)))}</div>
           <div>→ <strong>${esc(change.state)}</strong> <span class="muted small">${change.edited ? "edited" : "recorded"}</span></div>
+          ${fate ? `<div class="small">${esc(fate)}</div>` : ""}
           <div class="muted small">drag to move this change · click to edit</div>`;
       } else {
+        const simSeg = sim && segmentAt(helperLane(sim, this._window.start, this._window.end).map((b) => ({ from: b.t0, to: b.t1, state: b.state })), t);
         html = `<div class="mono small">${esc(this._fullTime(t))}</div>
-          <div><strong>${seg ? esc(seg.state) : "no data"}</strong>${seg && track.numeric && !Number.isNaN(toNumber(seg.state)) && unit ? ` ${esc(unit)}` : ""}</div>
+          ${sim ? `<div>in the sandbox: <strong>${simSeg ? esc(simSeg.state) : "no data"}</strong></div>` : ""}
+          <div>${sim ? "recorded: " : ""}<strong>${seg ? esc(seg.state) : "no data"}</strong>${seg && track.numeric && !Number.isNaN(toNumber(seg.state)) && unit ? ` ${esc(unit)}` : ""}</div>
           ${seg ? `<div class="muted small">since ${esc(this._fullTime(seg.from))}</div>` : ""}
           ${track?.segments ? `<div class="muted small">drag to shift the whole track</div>` : ""}`;
       }
@@ -7420,7 +7902,9 @@ class EventSimulatorPanel extends Base {
       const hit = this._resultsHit(ev);
       if (hit?.run) {
         const r = hit.run;
+        const member = this._runMember(r);
         html = `<div class="mono small">${esc(this._fullTime(r.started))}</div>
+          ${member ? `<div class="small">${esc(member.alias || member.entity_id)}</div>` : ""}
           <div><strong>${esc(outcomeText(r))}</strong></div>
           ${r.trigger ? `<div class="small">${esc(describeTrigger(r.trigger))}</div>` : ""}
           <div class="muted small">click for details</div>`;
@@ -7518,6 +8002,9 @@ class EventSimulatorPanel extends Base {
       this._render();
     }
     else if (action === "cfg-revert") this._revertConfig();
+    else if (action === "chain-edit") this._editMember(el.dataset.entity);
+    else if (action === "chain-drop") this._dropMember(el.dataset.entity);
+    else if (action === "chain-restore") this._restoreMember(el.dataset.entity);
     else if (action === "sc-save") this._onSave(false);
     else if (action === "sc-save-as") this._onSave(true);
     else if (action === "sc-save-name") this._saveScenario(!!this._saveForm?.asNew, this.shadowRoot.getElementById("sc-name")?.value);
@@ -7981,6 +8468,27 @@ class EventSimulatorPanel extends Base {
       .vdiff { margin-right: 6px; }
       .vdiff s { color: var(--secondary-text-color); }
       .vdiff.threshold strong, .vdiff.duration strong { background: rgba(255,152,0,.22); border-radius: 3px; padding: 0 3px; }
+      .chain { flex: 1 1 100%; min-width: 0; border-top: 1px solid var(--divider-color); padding-top: 10px; }
+      .chain > summary { cursor: pointer; }
+      .chain-wait { display: flex; align-items: center; gap: 8px; }
+      .chain-error { margin-top: 6px; }
+      .chain-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+      .chain-list .member { padding: 6px 10px; border-radius: 6px; background: var(--secondary-background-color); border-left: 3px solid transparent; min-width: 0; }
+      .chain-list .member.editing { border-left-color: var(--primary-color); }
+      .m-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+      .m-head .mono { overflow-wrap: anywhere; }
+      .m-actions { margin-left: auto; display: inline-flex; gap: 6px; }
+      .m-actions button { padding: 2px 10px; font-size: 0.85em; }
+      .m-reasons { margin: 2px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
+      .chain-sim, .chain-dropped { margin-top: 6px; overflow-wrap: anywhere; }
+      .cfg-member { margin: -6px 0 10px; }
+      .chip.sim { background: rgba(var(--rgb-primary-color, 3, 169, 244), .15); color: var(--primary-color); }
+      .chip.stale-chip { background: rgba(255,152,0,.2); color: var(--warning-color, #ff9800); }
+      .ev.dropped { stroke-dasharray: 3 3; opacity: .5; }
+      .ev.dropped.edited, .ev.dropped.sel { opacity: 1; }
+      .ghost { opacity: .5; }
+      .line.ghost { stroke: var(--secondary-text-color); stroke-dasharray: 4 3; }
+      .bus-mark.left-out { stroke-dasharray: 2 3; opacity: .3; }
       .label-editor.fire { border-left-color: var(--success-color, #43a047); }
       .label-editor.nofire { border-left-color: var(--error-color, #db4437); }
       @media (max-width: 600px) {
