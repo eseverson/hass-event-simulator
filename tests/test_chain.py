@@ -252,7 +252,12 @@ def codes(result: dict[str, Any]) -> list[str]:
 
 async def test_config_reads_takes_triggers_conditions_and_templates_but_not_targets(hass: HomeAssistant):
     config = {
-        "triggers": [{"trigger": "numeric_state", "entity_id": "sensor.temp", "above": "input_number.limit"}],
+        "triggers": [
+            {"trigger": "numeric_state", "entity_id": "sensor.temp", "above": "input_number.limit"},
+            # A trigger's own target is what it watches.
+            {"trigger": "light.turned_on", "target": {"entity_id": "light.porch"}},
+            {"trigger": "device", "device_id": "dev1", "domain": "binary_sensor", "entity_id": "binary_sensor.dev_trigger", "type": "opened"},
+        ],
         "conditions": [{"condition": "template", "value_template": "{{ is_state('input_boolean.guest', 'on') }}"}],
         "actions": [
             {"if": [{"condition": "state", "entity_id": "input_boolean.guard", "state": "on"}], "then": [turn_on("light.x", "light")]},
@@ -260,6 +265,8 @@ async def test_config_reads_takes_triggers_conditions_and_templates_but_not_targ
             {"choose": [{"conditions": [{"condition": "state", "entity_id": "input_select.mode", "state": "away"}], "sequence": [{"action": "input_boolean.turn_on", "entity_id": "input_boolean.legacy"}]}]},
             {"action": "notify.notify", "data": {"message": "{{ states('sensor.outdoor') }}"}},
             {"event": "ping", "event_data": {"entity_id": "input_boolean.payload"}},
+            # A device action's entity is what it acts on.
+            {"device_id": "dev1", "domain": "light", "entity_id": "light.dev_action_target", "type": "turn_on"},
         ],
     }
     hass.states.async_set("input_boolean.guest", "off")
@@ -268,6 +275,8 @@ async def test_config_reads_takes_triggers_conditions_and_templates_but_not_targ
     assert history.config_reads(hass, config) == {
         "sensor.temp",
         "input_number.limit",
+        "light.porch",
+        "binary_sensor.dev_trigger",
         "input_boolean.guest",
         "input_boolean.guard",
         "binary_sensor.door",

@@ -111,6 +111,8 @@ _INPUT_ENTITY_ID = re.compile(r"^input_(?:select|text|number|boolean|datetime)\.
 _PAYLOAD_KEYS = frozenset({"data", "data_template", "target", "variables", "event_data", "event_data_template", "response_variable", "metadata", "for_each"})
 # Keys that make an action a service call, whose own `entity_id` is a target.
 _CALL_KEYS = ("action", "service", "service_template")
+# Keys that make a mapping a trigger or a condition rather than an action.
+_TRIGGER_OR_CONDITION_KEYS = ("trigger", "platform", "condition")
 
 
 class SimulatorError(Exception):
@@ -199,7 +201,7 @@ def async_get_automation(hass: HomeAssistant, entity_id: str) -> dict[str, Any]:
 
 @callback
 def config_reads(hass: HomeAssistant, config: dict[str, Any]) -> set[str]:
-    """The entities an automation config reads, from the config alone (an edited one has no entity to ask): the `entity_id` and entity-valued options of its enabled triggers and conditions, those inside its actions included (`if`, `choose`, `wait_for_trigger`, ...), the entities of its device triggers and conditions, and the entities its templates read, wherever they are (as `async_get_automation` reads them). Never the entities its actions name as targets: service-call targets and payloads and the data of the events it fires are left out, as is everything else under `_PAYLOAD_KEYS`."""
+    """The entities an automation config reads, from the config alone (an edited one has no entity to ask): the `entity_id` and entity-valued options of its enabled triggers and conditions, those inside its actions included (`if`, `choose`, `wait_for_trigger`, ...), the entities of its device triggers and conditions, and the entities its templates read, wherever they are (as `async_get_automation` reads them). Never the entities its actions act on: service-call targets and payloads, a device action's entity and the data of the events it fires are left out, as is everything else under `_PAYLOAD_KEYS` but a trigger's or condition's own `target`."""
     read_side = _without_payloads(config)
     references = _entity_valued_options(read_side) | _device_automation_entities(read_side)
     references |= _template_entities(hass, _template_strings(config))
@@ -207,7 +209,7 @@ def config_reads(hass: HomeAssistant, config: dict[str, Any]) -> set[str]:
 
 
 def _without_payloads(node: Any) -> Any:
-    """A copy of the config without action payloads and targets (`_PAYLOAD_KEYS`, a service call's own `entity_id`) and without disabled parts."""
+    """A copy of the config without what its actions act on and send, and without disabled parts: a service call's `target` and own `entity_id`, a device action's `entity_id`, and every other `_PAYLOAD_KEYS` entry. A trigger's or condition's `target` (`trigger: light.turned_on`) is what it watches, so it stays."""
     if isinstance(node, list):
         return [_without_payloads(item) for item in node]
     if not isinstance(node, dict):
@@ -215,7 +217,13 @@ def _without_payloads(node: Any) -> Any:
     if node.get("enabled") is False:
         return {}
     call = any(isinstance(node.get(key), str) for key in _CALL_KEYS)
-    return {key: _without_payloads(value) for key, value in node.items() if key not in _PAYLOAD_KEYS and not (call and key == "entity_id")}
+    # A device action: a device mapping that is no trigger or condition (a trigger's `target` may name a device too, but carries no `domain`).
+    device_action = "device_id" in node and "domain" in node and not any(key in node for key in _TRIGGER_OR_CONDITION_KEYS)
+    return {
+        key: _without_payloads(value)
+        for key, value in node.items()
+        if not (key in _PAYLOAD_KEYS and (call or key != "target")) and not ((call or device_action) and key == "entity_id")
+    }
 
 
 def _entity_ids(hass: HomeAssistant, references: Iterable[str]) -> set[str]:
