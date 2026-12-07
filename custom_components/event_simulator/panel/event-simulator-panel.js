@@ -954,15 +954,6 @@ export function chainTriggerConfig(configs) {
   };
 }
 
-/* What of a chain a replay depends on besides the configs: its members in order and the helpers
- * it simulates. A chain asked for again after an edit with the same key replays as before. */
-export function chainReplayKey(chain) {
-  return stableStringify({
-    members: (chain?.automations || []).map((a) => a.entity_id),
-    simulated: (chain?.simulated || []).map(({ entity_id, domain, config }) => ({ entity_id, domain, config })),
-  });
-}
-
 // ---- comparing two replays of a chain ------------------------------------------
 //
 // A chain replay runs twice: a baseline with the live configs and an "after" with the user's
@@ -3618,6 +3609,11 @@ class EventSimulatorPanel extends Base {
     this._memberEdits = new Map();
     this._cfgFor = null;
     this._resultChain = null; // the chain the shown result replayed
+    // The replay with the members' edits (#53), beside the baseline one above (`_result`, which
+    // runs the live configs): its normalized result, the chain and inputs it replayed, its error,
+    // and whether the inputs changed since. Only while some member is edited.
+    this._after = { result: null, chain: null, print: null, error: null, stale: false };
+    this._selectedSide = "before"; // which replay `_selectedRun` is a run of: "before" or "after"
     this._historyLoads = new Set(); // history loads in flight: {token}
     // Saved scenarios. `_scenario` is the one loaded or last saved ({scenario_id, name});
     // `_savedPrint` the scenarioFingerprint of the panel state it was saved or loaded as.
@@ -3633,16 +3629,17 @@ class EventSimulatorPanel extends Base {
     this._printCache = null;
     this._focusName = false; // focus the name prompt on the next render
     this._open = {}; // open state of <details data-key>, kept across redraws
-    // Auto-run: replay after every change (debounced, latest wins); see ReplayScheduler.
+    // Auto-run: replay after every change (debounced, latest wins); see ReplayScheduler. Two
+    // replays, the baseline and the one after the edits (#53): see ReplayPair.
     this._autoRun = readAutoRunPref();
-    this._replay = null; // the replay in flight: {seq, print, unsub, done}
-    this._resultPrint = null; // _fingerprint() of the inputs the shown result came from
+    this._inflight = { baseline: null, after: null }; // the replays in flight: {role, seq, print, unsub, done, chain}
+    this._resultPrint = null; // _replayPrint("baseline") of the inputs the shown result came from
     this._renderDeferred = false; // a render held back until a drag ends
     this._resumeReplay = false;
-    this._scheduler = new ReplayScheduler({
+    this._replays = new ReplayPair({
       enabled: this._autoRun,
-      start: (seq, opts) => this._startReplay(seq, opts),
-      cancel: (seq) => this._cancelReplay(seq),
+      start: (role, seq, opts) => this._startReplay(role, seq, opts),
+      cancel: (role, seq) => this._cancelReplay(role, seq),
     });
     // Suggest mode: the same timeline, tracks and window, plus labeled periods. Label edits
     // share the undo history (entries with `labels`: the list as it was before).
@@ -3715,7 +3712,7 @@ class EventSimulatorPanel extends Base {
   }
 
   get _running() {
-    return this._scheduler.running;
+    return this._replays.running;
   }
 
   set hass(hass) {
@@ -3751,7 +3748,7 @@ class EventSimulatorPanel extends Base {
     window.addEventListener("keydown", this._onShortcut);
     if (this._resumeReplay) {
       this._resumeReplay = false;
-      this._scheduler.change();
+      this._replays.change();
       this._render();
     }
   }
@@ -3759,8 +3756,8 @@ class EventSimulatorPanel extends Base {
   disconnectedCallback() {
     window.removeEventListener("keydown", this._onShortcut);
     // Off screen nothing shows a replay, so none runs; one owed is made up on return.
-    this._resumeReplay = this._scheduler.running || this._scheduler.dirty;
-    this._scheduler.invalidate();
+    this._resumeReplay = this._replays.running || this._replays.dirty;
+    this._replays.invalidate();
     this._resizeObserver?.disconnect();
     cancelAnimationFrame(this._frame);
   }
@@ -3770,7 +3767,7 @@ class EventSimulatorPanel extends Base {
   async _connect() {
     // A reconnect drops the replay subscription without an answer; ask again.
     this._hass.connection?.addEventListener?.("ready", () => {
-      if (this._scheduler.running) this._scheduler.change();
+      for (const s of [this._replays.baseline, this._replays.after]) if (s.running) s.change();
       if (this._suggestScheduler.running) this._suggestScheduler.change();
       if (this._chainBusy || this._chainError) this._scheduleChain();
     });
@@ -3981,21 +3978,14 @@ class EventSimulatorPanel extends Base {
     this._scheduleTimeline();
   }
 
-  _configOrNull() {
-    try {
-      return this._runConfig();
-    } catch {
-      return null;
-    }
-  }
-
   /* The config whose triggers decide the lanes, the bus events loaded and the calendars: the
-   * run config, or with a chain of several the triggers of all of them (#53). */
+   * run config, or the triggers of every member as edited and as live (#53), since the baseline
+   * replay runs the live configs on the same lanes. */
   _triggerConfig() {
-    const chain = this._chainRoot() ? this._chain : null;
-    if (!chain || chain.automations.length < 2) return this._configOrNull();
-    const configs = this._runConfigs(chain);
-    return chainTriggerConfig(chain.automations.map((a) => configs[a.entity_id]));
+    const chain = this._replayChain();
+    const run = this._runConfigs(chain);
+    const live = this._liveConfigs(chain);
+    return chainTriggerConfig(chain.automations.flatMap((a) => [run[a.entity_id], live[a.entity_id]]));
   }
 
   /* Fetch the device lanes again when the run config's device triggers changed, then the bus
@@ -4331,6 +4321,12 @@ class EventSimulatorPanel extends Base {
       fresh.forEach((id, i) => {
         const member = chain.automations.find((a) => a.entity_id === id);
         this._members.set(id, found[i] || { config: member.edited ? null : member.config, referenced_entities: [] });
+        // A saved scenario's edit the live automation has since caught up with is no edit.
+        const edit = this._memberEdits.get(id);
+        if (found[i]?.config && edit && stableStringify(edit.config) === stableStringify(found[i].config)) {
+          this._memberEdits.delete(id);
+          this._chainEdits++;
+        }
       });
     } catch (e) {
       chain = null;
@@ -4357,6 +4353,7 @@ class EventSimulatorPanel extends Base {
     this._syncChainTracks();
     this._refreshDeviceLanes();
     this._loadCalendars();
+    // An edit that sets off nothing new leaves the baseline as it was (see _replayCurrent).
     this._markStale();
     this._settleBaseline();
     this._render();
@@ -4367,7 +4364,16 @@ class EventSimulatorPanel extends Base {
    * removed by hand stays away while the chain still wants it. */
   _syncChainTracks() {
     const chain = this._chain;
-    const { ids, total } = chainTrackIds(this._automation?.referenced_entities || [], chain, MAX_ENTITIES);
+    // Both replays' inputs (#53): the chain's `reads` follow the edits, and the baseline runs the
+    // live configs, so an edited member's live entities stay too (the root's are its own).
+    const root = chain.automations[0]?.entity_id;
+    const edited = this._editedMembers().map((a) => a.entity_id);
+    const own = [
+      ...(this._automation?.referenced_entities || []),
+      ...(edited.includes(root) ? chain.automations[0].reads || [] : []),
+      ...edited.filter((id) => id !== root).flatMap((id) => this._members.get(id)?.referenced_entities || []),
+    ];
+    const { ids, total } = chainTrackIds(own, chain, MAX_ENTITIES);
     const wanted = new Set(ids);
     const before = this._chainWanted;
     this._chainWanted = wanted;
@@ -4398,9 +4404,10 @@ class EventSimulatorPanel extends Base {
     this._updateDirty();
   }
 
-  /* The edited configs the chain is asked about: the selected automation's and the members'. */
+  /* The edited configs the chain is asked about: the selected automation's and the members' (a
+   * dropped member's edit waits until it is added back). */
   _editedConfigs() {
-    const configs = Object.fromEntries([...this._memberEdits].map(([id, edit]) => [id, edit.config]));
+    const configs = Object.fromEntries([...this._memberEdits].filter(([id]) => !this._chainExclude.includes(id)).map(([id, edit]) => [id, edit.config]));
     if (this._cfgDraft && this._entityId) configs[this._entityId] = this._cfgDraft;
     return configs;
   }
@@ -4425,6 +4432,28 @@ class EventSimulatorPanel extends Base {
     return Object.fromEntries(
       chain.automations.map((a) => [a.entity_id, a.entity_id === root ? this._runConfig() : (this._memberEdits.get(a.entity_id)?.config ?? this._memberLive(a.entity_id))])
     );
+  }
+
+  /* Every member's config as it is in Home Assistant, which the baseline replay runs. Not the
+   * chain's own `config`: for an edited member that is the edit. */
+  _liveConfigs(chain) {
+    return Object.fromEntries(chain.automations.map((a, i) => [a.entity_id, i === 0 ? this._savedConfig() : this._memberLive(a.entity_id)]));
+  }
+
+  /* The members of the chain a replay runs that are edited: the after replay runs while there is one. */
+  _editedMembers() {
+    if (!this._automation) return [];
+    const chain = this._replayChain();
+    const root = chain.automations[0]?.entity_id;
+    return chain.automations.filter((a) => (a.entity_id === root ? this._cfgDraft !== null : this._memberEdits.has(a.entity_id)));
+  }
+
+  /* Tell the replays whether there is an edit to replay; without one the after result goes. */
+  _syncEdited() {
+    const edited = this._editedMembers().length > 0;
+    if (edited === this._replays.edited) return;
+    if (!edited) this._clearAfter();
+    this._replays.setEdited(edited);
   }
 
   /* A member's config as it is in Home Assistant. */
@@ -4467,6 +4496,17 @@ class EventSimulatorPanel extends Base {
     this._chainExclude = this._chainExclude.filter((id) => id !== entityId);
     this._scheduleChain();
     this._render();
+  }
+
+  /* Members the after replay could not load: an edit the sandbox refuses is that replay's
+   * error, naming the member (the baseline reports a refused live config, see _onRefused). */
+  _onRefusedEdit(refused) {
+    const edited = new Set(this._editedMembers().map((a) => a.entity_id));
+    const own = refused.filter((r) => edited.has(r.entity_id));
+    if (!own.length) return;
+    const first = describeRunError(own[0].error || { message: "The sandbox could not load it." });
+    const who = own.map((r) => r.alias || r.entity_id).join(", ");
+    this._after.error = { ...first, title: `The edited ${who} could not be replayed`, message: `${first.title}: ${first.message}` };
   }
 
   /* Members a replay could not load (`loaded: false`): each but the root is dropped from the
@@ -5110,7 +5150,7 @@ class EventSimulatorPanel extends Base {
         }
       }
     }
-    this._markStale();
+    this._markStale("config");
     // An edit may name other calendars (its own key: one read per set of calendars), other
     // device triggers or event types (#48), and set off other automations (#53).
     this._loadCalendars();
@@ -5133,7 +5173,7 @@ class EventSimulatorPanel extends Base {
     } else this._cfgDraft = null;
     this._cfgError = null;
     this._renderConfig();
-    this._markStale();
+    this._markStale("config");
     this._refreshDeviceLanes();
     this._scheduleChain();
     this._render();
@@ -5387,51 +5427,81 @@ class EventSimulatorPanel extends Base {
     this._resultChain = null;
     this._runError = null;
     this._selectedRun = null;
+    this._selectedSide = "before";
     this._resultStale = false;
     this._resultPrint = null;
-    this._scheduler.reset();
+    this._clearAfter();
+    this._syncEdited();
+    this._replays.reset();
+  }
+
+  /* The after replay's result no longer applies (no edit left, or nothing at all does). */
+  _clearAfter() {
+    this._after = { result: null, chain: null, print: null, error: null, stale: false };
+    if (this._selectedSide === "after") {
+      this._selectedSide = "before";
+      this._selectedRun = this._result?.runs[0]?.index ?? null;
+    }
   }
 
   /* Something a replay depends on changed: the shown result is out of date, and auto-run
-   * replays once the changes pause. */
-  _markStale() {
-    if (this._result) this._resultStale = true;
-    this._scheduler.change();
+   * replays once the changes pause. `kind` "config" is a config edit, which only the after
+   * replay runs (#53); a replay whose inputs are as they were is left alone. */
+  _markStale(kind = null) {
+    this._syncEdited();
+    const baseline = kind !== "config" && !this._replayCurrent("baseline");
+    const after = baseline || !this._replayCurrent("after");
+    if (baseline && this._result) this._resultStale = true;
+    if (after && this._after.result) this._after.stale = true;
+    if (baseline || after) this._replays.change(baseline ? null : "config");
     this._suggestChanged();
+  }
+
+  /* Whether the `role` replay in flight, or else the one shown, has the inputs it would have now:
+   * then a change that leaves them so (lanes rebuilt the same, the chain asked again after an
+   * edit) does not replay it, and the baseline in flight runs on while the edits replay. */
+  _replayCurrent(role) {
+    if (this._replays.scheduler(role).dirty) return false;
+    const shown = role === "after" ? (this._after.error ? null : this._after.result && this._after.print) : this._runError ? null : this._result && this._resultPrint;
+    const print = this._inflight[role]?.print ?? shown;
+    return !!print && print === this._replayPrint(role);
   }
 
   /* Whether a replay can start now: an automation, no load pending, a config that parses. */
   _syncReady() {
-    this._scheduler.setReady(this._mode === "replay" && !!this._automation && !this._loading && !this._cfgError && !this._chainBusy);
+    this._replays.setReady(this._mode === "replay" && !!this._automation && !this._loading && !this._cfgError && !this._chainBusy);
     this._suggestScheduler.setReady(this._mode === "suggest" && this._canSuggest());
   }
 
   _run() {
-    this._scheduler.runNow();
+    this._replays.runNow();
   }
 
   _setAutoRun(on) {
     this._autoRun = !!on;
     writeAutoRunPref(this._autoRun);
-    this._scheduler.setEnabled(this._autoRun);
+    this._replays.setEnabled(this._autoRun);
     this._render();
   }
 
-  /* ReplayScheduler's `start`: send replay `seq`, or skip it when nothing changed since the
-   * shown result (unless forced by Run now) or the request is too large to send. */
-  _startReplay(seq, { forced }) {
-    const print = this._replayPrint();
-    if (!forced && this._result && !this._runError && print === this._resultPrint) {
-      this._resultStale = false;
+  /* ReplayPair's `start`: send the `role` replay `seq` ("baseline": the live configs; "after":
+   * the members' edits, #53), or skip it when nothing it depends on changed since its shown
+   * result (unless forced by Run now) or the request is too large to send. */
+  _startReplay(role, seq, { forced }) {
+    const after = role === "after";
+    const print = this._replayPrint(role);
+    const shown = after ? this._after : { result: this._result, error: this._runError, print: this._resultPrint };
+    if (!forced && shown.result && !shown.error && print === shown.print) {
+      if (after) this._after.stale = false;
+      else this._resultStale = false;
       this._renderSoon();
       return null;
     }
-    // The chain with its members' configs as edited (#53), under the baseline role; a chain of
-    // the root alone is exactly the single-automation scenario.
+    // A chain of the root alone is exactly the single-automation scenario.
     const chain = this._replayChain();
     const scenario = buildChainScenario({
       chain,
-      configs: this._runConfigs(chain),
+      configs: after ? this._runConfigs(chain) : this._liveConfigs(chain),
       start: this._window.start,
       end: this._window.end,
       tracks: this._tracks,
@@ -5440,16 +5510,17 @@ class EventSimulatorPanel extends Base {
       helpers: this._replayHelpers,
       lanes: this._lanes,
     });
-    const message = simulateSubscribeMessage(scenario, "baseline");
+    const message = simulateSubscribeMessage(scenario, role);
     const size = messageBytes(message);
     const tooLarge = messageSizeError(message, size);
     if (tooLarge) {
-      this._runError = describeRunError(tooLarge);
+      if (after) this._after.error = describeRunError(tooLarge);
+      else this._runError = describeRunError(tooLarge);
       this._renderSoon();
       return null;
     }
-    const replay = { seq, print, unsub: null, done: false, chain };
-    this._replay = replay;
+    const replay = { role, seq, print, unsub: null, done: false, chain };
+    this._inflight[role] = replay;
     this._hass.connection
       .subscribeMessage((event) => this._onReplayEvent(replay, event), message, { resubscribe: false })
       .then((unsub) => {
@@ -5461,12 +5532,12 @@ class EventSimulatorPanel extends Base {
     return { size };
   }
 
-  /* ReplayScheduler's `cancel`: abandon replay `seq`; unsubscribing kills its child. */
-  _cancelReplay(seq) {
-    const replay = this._replay;
+  /* ReplayPair's `cancel`: abandon the `role` replay `seq`; unsubscribing kills its child. */
+  _cancelReplay(role, seq) {
+    const replay = this._inflight[role];
     if (!replay || replay.seq !== seq) return;
     replay.done = true;
-    this._replay = null;
+    this._inflight[role] = null;
     this._unsubscribe(replay);
   }
 
@@ -5481,24 +5552,40 @@ class EventSimulatorPanel extends Base {
     if (replay.done) return;
     replay.done = true;
     this._unsubscribe(replay);
-    if (this._replay === replay) this._replay = null;
-    if (!this._scheduler.finish(replay.seq)) return; // a newer replay replaced it
+    const role = replay.role;
+    if (this._inflight[role] === replay) this._inflight[role] = null;
+    if (!this._replays.finish(role, replay.seq)) return; // a newer replay replaced it
     const outcome = replayOutcome(event);
+    const after = role === "after";
     if (outcome.kind === "error") {
-      this._runError = outcome.error;
-      if (this._result) this._resultStale = true;
+      if (after) {
+        this._after.error = outcome.error;
+        if (this._after.result) this._after.stale = true;
+      } else {
+        this._runError = outcome.error;
+        if (this._result) this._resultStale = true;
+      }
     } else if (outcome.kind === "result") {
-      const selected = this._selectedRun;
-      this._result = normalizeResult(outcome.result);
-      this._resultChain = replay.chain;
-      this._runError = null;
-      this._resultPrint = replay.print;
+      // A plain replay's runs name no member: they are the root's (memberIndexed).
+      const result = memberIndexed(normalizeResult(outcome.result), replay.chain);
+      const stale = this._replays.scheduler(role).dirty || this._replayPrint(role) !== replay.print;
       const refused = refusedMembers(outcome.result, replay.chain);
-      if (refused.length) this._onRefused(refused, replay.chain);
-      this._resultStale = this._scheduler.dirty || this._replayPrint() !== replay.print;
+      if (after) {
+        this._after = { result, chain: replay.chain, print: replay.print, error: null, stale };
+        if (refused.length) this._onRefusedEdit(refused);
+      } else {
+        this._result = result;
+        this._resultChain = replay.chain;
+        this._runError = null;
+        this._resultPrint = replay.print;
+        this._resultStale = stale;
+        if (refused.length) this._onRefused(refused, replay.chain);
+      }
       // Keep the run being inspected across replays when it is still there.
-      const runs = this._result.runs;
-      this._selectedRun = runs.some((r) => r.index === selected) ? selected : (runs[0]?.index ?? null);
+      if (after === (this._selectedSide === "after")) {
+        const runs = result.runs;
+        if (!runs.some((r) => r.index === this._selectedRun)) this._selectedRun = runs[0]?.index ?? null;
+      }
     }
     this._renderSoon();
   }
@@ -5544,24 +5631,32 @@ class EventSimulatorPanel extends Base {
     return this._prints().full;
   }
 
-  /* The same without labels and Suggest options: what a replay depends on. */
-  _replayPrint() {
-    return this._prints().replay;
+  /* The same without labels and Suggest options: what the `role` replay depends on (#53: the
+   * baseline runs the live configs, the after replay the edits). */
+  _replayPrint(role = "baseline") {
+    return this._prints()[role];
   }
 
   _prints() {
-    const parts = [this._entityId, this._window.start, this._window.end, this._labels, this._mode, this._tolerance, this._replayHelpers, this._chain, this._chainEdits, ...this._tracks.flatMap((t) => [t.entity_id, t.initial, t.events, t.shift]), ...this._lanes.flatMap((l) => [l.id, l.events])];
+    const parts = [this._entityId, this._window.start, this._window.end, this._labels, this._mode, this._tolerance, this._replayHelpers, this._chain, this._chainEdits, this._chainExclude, ...this._tracks.flatMap((t) => [t.entity_id, t.initial, t.events, t.shift]), ...this._lanes.flatMap((l) => [l.id, l.events])];
     const c = this._printCache;
     if (!c || c.parts.length !== parts.length || c.parts.some((x, i) => x !== parts[i]) || c.config !== this._runConfig()) {
       const payload = this._payload();
-      const { labels, suggest_options, ...replay } = payload;
+      // The configs and the saved chain go in per replay, below.
+      const { labels, suggest_options, automation, chain: saved, ...replay } = payload;
       // What the lanes send (#48) is part of what a replay depends on.
       const bus = this._lanes.flatMap((l) => l.events.map(stripMarks));
       // So is the chain (#53): who is in it, what it simulates, and each member's config.
       const chain = this._replayChain();
-      const configs = this._runConfigs(chain);
-      const members = chain.automations.map((a) => [a.entity_id, configs[a.entity_id]]);
-      this._printCache = { parts, config: this._runConfig(), full: scenarioFingerprint(payload), replay: scenarioFingerprint({ ...replay, helpers: scenarioHelpers(this._replayHelpers), bus, chain: { members, simulated: chain.simulated } }) };
+      const common = stableStringify({ ...replay, helpers: scenarioHelpers(this._replayHelpers), bus, simulated: chain.simulated });
+      const members = (configs) => stableStringify(chain.automations.map((a) => [a.entity_id, configs[a.entity_id]]));
+      this._printCache = {
+        parts,
+        config: this._runConfig(),
+        full: scenarioFingerprint(payload),
+        baseline: `${common}|${members(this._liveConfigs(chain))}`,
+        after: `${common}|${members(this._runConfigs(chain))}`,
+      };
     }
     return this._printCache;
   }
@@ -5791,6 +5886,8 @@ class EventSimulatorPanel extends Base {
   // ---- rendering ----------------------------------------------------------
 
   _render() {
+    // An edit may have gone (reverted, its member dropped): its after result goes with it.
+    this._syncEdited();
     if (!this._rendered) {
       this.shadowRoot.innerHTML = `<style>${this._css()}</style><div class="page"><div id="root"></div><div id="detail"></div><div id="config"></div></div>`;
       this._rendered = true;
@@ -6290,9 +6387,11 @@ class EventSimulatorPanel extends Base {
   }
 
   _runHint() {
+    if (this._replays.after.running) return this._replays.baseline.running ? "Replaying the window as the automations are and with the edits…" : "Replaying the window with the edits…";
     if (this._running) return "Replaying the window in the sandbox…";
     if (this._chainBusy && this._mode === "replay") return "Finding the automations this one sets off…";
-    if (!this._autoRun && this._automation && (this._resultStale || !this._result)) {
+    const owed = this._resultStale || !this._result || this._after.stale || (this._replays.edited && !this._after.result);
+    if (!this._autoRun && this._automation && owed) {
       if (this._cfgError) return "The edited automation config does not parse; fix it or revert it below.";
       return "Auto-run is off: Run now replays the window with the changes so far.";
     }
@@ -6305,11 +6404,7 @@ class EventSimulatorPanel extends Base {
     const left = interacting ? this._tracks.reduce((n, t) => n + droppedChanges(t, interacting, start).size, 0) : 0;
     const events = this._tracks.reduce((n, t) => n + t.events.length, 0) - left;
     const edited = this._tracks.filter((t) => t.edited).length;
-    const what = [
-      edited ? `${edited} edited track${edited === 1 ? "" : "s"}` : "",
-      this._cfgDraft ? "the edited automation config" : "",
-      this._memberEdits.size ? `${this._memberEdits.size} edited member${this._memberEdits.size === 1 ? "" : "s"} of the chain` : "",
-    ].filter(Boolean);
+    const what = edited ? [`${edited} edited track${edited === 1 ? "" : "s"}`] : [];
     const bus = this._lanes.reduce((n, l) => n + (interacting ? l.events.filter((e) => !isRecreatedBusEvent(e, interacting, start)).length : l.events.length), 0);
     const calendarEvents = this._calendarIds().reduce((n, id) => n + calendarLane(this._calendars[id], this._clock.serverTimeZone, start, end).length, 0);
     const fired = [
@@ -6325,7 +6420,12 @@ class EventSimulatorPanel extends Base {
         ? "Calls to the chain's automations run in the sandbox; the rest are recorded, never made."
         : "Service calls are recorded, never made.";
     const own = left ? ` ${left} recorded change${left === 1 ? " the chain makes itself is" : "s the chain makes itself are"} left out.` : "";
-    return `Replays ${members > 1 ? `a chain of ${members} automations against ` : ""}${events} state change${events === 1 ? "" : "s"} on ${this._tracks.length} track${this._tracks.length === 1 ? "" : "s"}${fired}${what.length ? `, with ${what.join(" and ")}` : ""}${this._autoRun ? ", after every change" : ""}.${own} ${calls}`;
+    // With an edit it replays twice (#53); a dropped member's edit waits until it is back.
+    const configs = this._editedMembers().length;
+    const twice = configs
+      ? ` It replays twice, with the automations as they are in Home Assistant and with ${configs === 1 ? "the edited config" : `the ${configs} edited configs`}, and marks what changed.`
+      : "";
+    return `Replays ${members > 1 ? `a chain of ${members} automations against ` : ""}${events} state change${events === 1 ? "" : "s"} on ${this._tracks.length} track${this._tracks.length === 1 ? "" : "s"}${fired}${what.length ? `, with ${what.join(" and ")}` : ""}${this._autoRun ? ", after every change" : ""}.${twice}${own} ${calls}`;
   }
 
   _automationOptions() {
@@ -6356,6 +6456,8 @@ class EventSimulatorPanel extends Base {
       this._notice ? `<div class="alert info">${esc(this._notice)}</div>` : "",
       this._loading ? `<div class="alert info"><span class="spinner"></span>${esc(this._loading)}</div>` : "",
       this._mode === "replay" ? this._runErrorHtml() : "",
+      // The replay with the edits (#53) fails on its own, an edit the sandbox refuses say.
+      this._mode === "replay" ? this._runErrorHtml(this._after.error, "after-error", "With the edits: ") : "",
       // What working out the chain found (#53): templated targets, scripts, helper settings.
       this._chainRoot() && this._chain?.warnings.length ? this._warningsHtml(this._chain.warnings.map(normalizeWarning), "working out the chain", "chain-warn") : "",
       this._labelError && !this._labelSel ? `<div class="alert error" role="alert">${esc(this._labelError)}</div>` : "",
@@ -6462,18 +6564,17 @@ class EventSimulatorPanel extends Base {
 
   /* A failed run: what went wrong in words, and the code and the child's last log lines
    * in a collapsible block. */
-  _runErrorHtml() {
-    const e = this._runError;
+  _runErrorHtml(e = this._runError, key = "run-error", lead = "") {
     if (!e) return "";
     const lines = e.stderr ? e.stderr.split("\n").length : 0;
     const details =
       e.code && e.code !== "unknown_command"
-        ? `<details class="failure" data-key="run-error" ${this._openAttr("run-error")}>
+        ? `<details class="failure" data-key="${key}" ${this._openAttr(key)}>
             <summary>Details: error code <span class="mono">${esc(e.code)}</span>${lines ? `, last ${lines} line${lines === 1 ? "" : "s"} the sandbox logged` : ""}</summary>
             ${e.stderr ? `<pre class="stderr">${esc(e.stderr)}</pre>` : `<div class="small muted">The sandbox logged nothing before it stopped.</div>`}
           </details>`
         : "";
-    return `<div class="alert error run-error${this._running ? " updating" : ""}"><div class="alert-body"><strong>${esc(e.title)}</strong><div class="msg">${esc(e.message)}</div>${details}</div></div>`;
+    return `<div class="alert error run-error${this._running ? " updating" : ""}"><div class="alert-body"><strong>${esc(lead)}${esc(e.title)}</strong><div class="msg">${esc(e.message)}</div>${details}</div></div>`;
   }
 
   /* Result warnings, grouped by code, each with the virtual time it happened at. */
