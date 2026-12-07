@@ -14,6 +14,7 @@ from astral.location import Location
 import pytest
 
 from custom_components.event_simulator.suggest.evaluate import Evaluator
+from custom_components.event_simulator.websocket import CALENDAR_OFFSET_ELAPSED
 from custom_components.event_simulator.suggest.model import (
     CalendarTrigger,
     Candidate,
@@ -260,7 +261,7 @@ def sandbox_runs() -> dict[str, list[dict[str, Any]]]:
 @pytest.mark.parametrize("name", list(CANDIDATES))
 def test_evaluator_matches_the_sandbox(name, sandbox_runs):
     timeline = Timeline.from_scenario(INITIAL, EVENTS, START, END, calendars=CALENDARS, time_zone=CORE["time_zone"])
-    evaluator = Evaluator(timeline, time_zone=CORE["time_zone"], sun_events=sun_events)
+    evaluator = Evaluator(timeline, time_zone=CORE["time_zone"], sun_events=sun_events, calendar_offset_elapsed=CALENDAR_OFFSET_ELAPSED)
     candidate = CANDIDATES[name]
 
     def rounded(at: float) -> int:
@@ -315,3 +316,7 @@ def test_calendar_triggers_fire_at_each_event_plus_the_offset():
         ["25 16:00"],  # the paper pickup on the 26th, named only before 12:00
         ["24 22:00"],  # it ends on the 27th at 00:00 CET: 48 h of wall time earlier is 00:00 CEST on the 25th, 49 real hours
     ]
+    # From 2026.12 the offset is elapsed time: 48 real hours before the 27th at 00:00 CET; the other events are clear of the DST change.
+    elapsed = Evaluator(timeline, time_zone=CORE["time_zone"], calendar_offset_elapsed=True)
+    assert [datetime.fromtimestamp(t, UTC).strftime("%d %H:%M") for t in elapsed.trigger_fires(CANDIDATES["calendar"].triggers[4])] == ["24 23:00"]
+    assert [elapsed.trigger_fires(trigger) for trigger in CANDIDATES["calendar"].triggers[:4]] == [evaluator.trigger_fires(trigger) for trigger in CANDIDATES["calendar"].triggers[:4]]

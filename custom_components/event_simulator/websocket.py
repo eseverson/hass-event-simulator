@@ -16,6 +16,7 @@ import voluptuous as vol
 import yaml
 
 from homeassistant.components import websocket_api
+from homeassistant.const import MAJOR_VERSION, MINOR_VERSION
 from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv, entity_registry as er
@@ -602,6 +603,10 @@ def async_sun_events(hass: HomeAssistant) -> Callable[[date], dict[str, datetime
     return sun_events
 
 
+# From 2026.12 the calendar trigger adds its offset as elapsed time instead of to the local wall time (`components/calendar/trigger.py::_add_elapsed_time`); the miner's evaluator follows the Home Assistant the sandbox runs, which is this one.
+CALENDAR_OFFSET_ELAPSED = (MAJOR_VERSION, MINOR_VERSION) >= (2026, 12)
+
+
 def _mine(
     data: dict[str, Any],
     start: datetime,
@@ -640,6 +645,7 @@ def _mine(
         options=SuggestOptions.from_dict(options),
         should_stop=should_stop,
         taken=taken,
+        calendar_offset_elapsed=CALENDAR_OFFSET_ELAPSED,
     )
 
 

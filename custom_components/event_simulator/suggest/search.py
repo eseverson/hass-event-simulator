@@ -2002,6 +2002,7 @@ def suggest(
     options: SuggestOptions | None = None,
     should_stop: Callable[[], bool] | None = None,
     taken: Iterable[str] = (),
+    calendar_offset_elapsed: bool = False,
 ) -> SuggestResult:
     """Search candidate automations that fire at the labeled anchors and nowhere they should not; see the module docstring.
 
@@ -2019,7 +2020,7 @@ def suggest(
         labels = Labels([*labels.labels, *starts], labels.tolerance)
     if not labels.anchors:
         return SuggestResult()
-    evaluator = Evaluator(timeline, time_zone=time_zone, sun_events=sun_events)
+    evaluator = Evaluator(timeline, time_zone=time_zone, sun_events=sun_events, calendar_offset_elapsed=calendar_offset_elapsed)
     search = _Search(timeline, labels, evaluator, options, check)
     anchors = labels.anchors
     paired = any(label.anchor == "both" for label in labels.fire_periods)

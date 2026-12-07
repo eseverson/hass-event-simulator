@@ -7,7 +7,7 @@ The miner scores thousands of candidates, so this re-implements the trigger and 
 - time: fires at the local wall time each day, DST-correct: on a fall-back day an ambiguous time fires twice, on a spring-forward day a skipped time does not fire.
 - time at an entity (`at: input_datetime.x`, a timestamp sensor, optionally `offset`): every write of the entity re-arms it at the time the new state holds plus the offset. An input_datetime with a date (local midnight without a time) adds the offset to the local wall time and arms when that is now or later; one with only a time fires every day at that time plus the offset, wrapped around midnight; a `device_class: timestamp` sensor arms when its time plus the offset is strictly later than now. A state without a time (unknown, unavailable, a sensor without the device class, a timestamp without a zone) arms nothing.
 - sun: fires at every `sun_events(date)[event] + offset`.
-- calendar: fires at every start (or end) of the calendar's events plus the offset (`Timeline.calendar`: the events given, else those its recorded states name), once per event, so two events starting together fire twice; an event starting after the window still fires inside it with a negative offset. An all-day event starts at local midnight, and the offset adds local wall time (as for a time at an entity).
+- calendar: fires at every start (or end) of the calendar's events plus the offset (`Timeline.calendar`: the events given, else those its recorded states name), once per event, so two events starting together fire twice; an event starting after the window still fires inside it with a negative offset. An all-day event starts at local midnight, and the offset adds elapsed time from 2026.12, local wall time before (as for a time at an entity).
 - event: fires at every bus event of its type whose data holds each of its `(key, value)` pairs, compared as they are (the event trigger's items comparison).
 - trend / derivative (#42): the helper's states are computed from its source as the helper does (`rates.py`, which lists where it differs), and the trigger on them is a state trigger to `on` (a trend: its gradient crossing `min_gradient`) or a numeric_state trigger (a derivative), as above.
 - conditions read the state at the fire time; errors (unknown entity, non-numeric value) fail the condition, as a condition error stops the run in Home Assistant.
@@ -18,7 +18,7 @@ Where this knowingly differs from Home Assistant (the sandbox is the exact answe
 - Time-change triggers fire exactly on the second; Home Assistant adds a 50-500 ms random offset.
 - Every fire counts as a run. The automation's `mode` only matters while an action runs, and the placeholder action finishes at once; two triggers firing at the same instant count twice.
 - The automation attaches at the window start, after the initial states are seeded (as the sandbox does); fires and `for:` timers due at or after the window end do not count.
-- Calendar: Home Assistant fetches the events of each 15-minute span ahead (the span shifted by the offset in local wall time), so an event whose offset time falls in the repeated or skipped hour of a DST change may fire once more or not at all there; this fires it once.
+- Calendar: Home Assistant fetches the events of each 15-minute span ahead (the span shifted by the offset, in local wall time before 2026.12), so an event whose offset time falls in the repeated or skipped hour of a DST change may fire once more or not at all there; this fires it once.
 - An entity's time due at the instant of its next write does not fire (that write re-arms it); Home Assistant compares an input_datetime's time with now on the local wall clock, which differs in the repeated hour of a fall-back day.
 - Not represented: templates, `value_template`, other entity-valued options (`above: sensor.y`, a time condition's `after: input_datetime.x`, a state condition's `state: input_select.x`), several entities in one trigger.
 - Sun: `sun_events(date)` must return what `homeassistant.helpers.sun.get_astral_event_date(hass, event, date)` does (aware datetimes, None on a polar day); where Home Assistant's sun condition errors on a missing event, this returns False.
@@ -102,8 +102,10 @@ def _matcher(values: tuple[Any, ...] | None, excluded: tuple[Any, ...] | None) -
 class Evaluator:
     """Fire times of candidates over one timeline. Trigger fire lists are cached, since the search reuses each trigger with many condition sets."""
 
-    def __init__(self, timeline: Timeline, *, time_zone: str | tzinfo, sun_events: SunEvents | None = None) -> None:
+    def __init__(self, timeline: Timeline, *, time_zone: str | tzinfo, sun_events: SunEvents | None = None, calendar_offset_elapsed: bool = False) -> None:
         self.timeline = timeline
+        # How a calendar trigger adds its offset: as elapsed time from Home Assistant 2026.12 (True), to the local wall time before (False); the caller says which Home Assistant it mirrors (see `calendar_fires`).
+        self.calendar_offset_elapsed = calendar_offset_elapsed
         self.start = timeline.start
         self.end = timeline.end
         # Home Assistant passes its loaded tzinfo (`dt_util.get_default_time_zone()`); a name is for tests and offline use. All of this runs in an executor thread.
@@ -326,9 +328,13 @@ class Evaluator:
         calendar = self.timeline.calendar(trigger.entity_id)
         if calendar is None:
             return []
-        # Home Assistant adds the offset to the aware local datetime: wall-clock arithmetic, so 48 h before midnight across a DST change is 49 or 47 real hours.
-        offset = timedelta(seconds=trigger.offset)
-        found = [((at + offset).timestamp(), n) for at, n in calendar.moments(trigger.event)]
+        if self.calendar_offset_elapsed:
+            # From 2026.12 Home Assistant adds the offset as elapsed time, through UTC (`components/calendar/trigger.py::_add_elapsed_time`, which `Timespan.with_offset` uses), so 48 h before midnight is 48 real hours across a DST change too.
+            found = [(at.timestamp() + trigger.offset, n) for at, n in calendar.moments(trigger.event)]
+        else:
+            # Before 2026.12 Home Assistant adds the offset to the aware local datetime: wall-clock arithmetic, so 48 h before midnight across a DST change is 49 or 47 real hours.
+            offset = timedelta(seconds=trigger.offset)
+            found = [((at + offset).timestamp(), n) for at, n in calendar.moments(trigger.event)]
         return sorted(item for item in found if self.start <= item[0] < self.end)
 
     def _event_fires(self, trigger: EventTrigger) -> list[float]:
