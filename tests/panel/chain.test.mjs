@@ -18,9 +18,12 @@ import {
   isRecreated,
   isRecreatedBusEvent,
   loneChain,
+  messageSizeError,
   parseTime,
   reasonText,
   refusedMembers,
+  saveMessage,
+  scenarioPayload,
   simulateSubscribeMessage,
   splitSimulatedInputs,
   timelineEdited,
@@ -328,10 +331,37 @@ test("adoptRecorded matches saved changes to recorded ones whatever their origin
   const adopted = adoptRecorded(saved, recorded);
   assert.equal(adopted.events[0], recorded.events[0], "a scenario saved before origins still reads as unedited");
   assert.equal(timelineEdited(adopted, recorded), false);
+  const initial = { state: "off", attributes: {}, last_changed: "2025-12-31T23:00:00+00:00" };
+  const withInitial = adoptRecorded({ ...saved, initial }, { ...recorded, initial: { ...initial, origin: { kind: "none" } } });
+  assert.equal(withInitial.initial.origin.kind, "none", "the initial state too");
 });
 
 test("chain warnings have headings of their own", () => {
   assert.equal(warningLabel("templated_target"), "Helper targets written as templates");
   assert.equal(warningLabel("chain_through_script"), "The chain is not followed through scripts");
   assert.equal(warningLabel("simulated_input_skipped"), "Recorded changes of simulated helpers that were skipped");
+});
+
+test("a saved scenario keeps who made a change only where a chain can make it itself", () => {
+  const user = { kind: "user", user_id: "u1" };
+  const tracksWithOrigins = [
+    { entity_id: "sensor.power", initial: null, events: [{ at: IN, entity_id: "sensor.power", state: "300", attributes: {}, origin: { kind: "none" } }] },
+    { entity_id: "input_boolean.away", initial: null, events: [{ at: IN, entity_id: "input_boolean.away", state: "on", attributes: {}, origin: user }] },
+    { entity_id: "timer.hall_occupancy", initial: null, events: [{ at: IN, entity_id: "timer.hall_occupancy", state: "idle", attributes: {}, origin: { kind: "none" } }] },
+    { entity_id: "automation.b", initial: null, events: [{ at: IN, entity_id: "automation.b", state: "off", attributes: {}, origin: auto("automation.a", IN) }] },
+  ];
+  const payload = scenarioPayload({ name: "x", entityId: "automation.a", automation: CFG_A, start: START, end: END, tracks: tracksWithOrigins });
+  const origins = Object.fromEntries(payload.events.map((e) => [e.entity_id, e.origin ?? null]));
+  assert.deepEqual(origins, { "sensor.power": null, "input_boolean.away": user, "timer.hall_occupancy": { kind: "none" }, "automation.b": auto("automation.a", IN) });
+  assert.equal(tracksWithOrigins[0].events[0].origin.kind, "none", "the tracks keep theirs");
+});
+
+test("a week of a chatty sensor with origins still fits one save message", () => {
+  const events = [];
+  for (let i = 0; i < 50000; i++) {
+    const at = new Date(START + i * 12e3).toISOString();
+    events.push({ at, entity_id: "sensor.house_power", state: (300 + (i % 997) / 10).toFixed(1), attributes: { unit_of_measurement: "W" }, last_changed: at, last_updated: at, origin: auto("automation.out", at) });
+  }
+  const payload = scenarioPayload({ name: "week", entityId: "automation.a", automation: CFG_A, start: START, end: START + 7 * 864e5, tracks: [{ entity_id: "sensor.house_power", initial: null, events }] });
+  assert.equal(messageSizeError(saveMessage(payload, null)), null);
 });

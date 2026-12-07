@@ -2234,6 +2234,12 @@ export class EditHistory {
 
 export const MAX_SCENARIO_NAME = 100; // store.MAX_NAME_LENGTH
 
+/* The domains whose recorded changes a chain can make itself: the helpers it simulates
+ * (sandbox/simulated.py SIMULATED_DOMAINS) and automations. Only their changes need who made
+ * them (`origin`, #53) in a saved scenario; kept on every change it would crowd a big one out
+ * of a save message, and the rest get theirs back from the recorder on load (adoptRecorded). */
+const ORIGIN_DOMAINS = new Set(["input_boolean", "input_number", "input_select", "input_text", "input_datetime", "input_button", "counter", "timer", "automation"]);
+
 /* The body of event_simulator/scenarios/save for the panel's current state. Times go
  * out as UTC ISO strings with a `Z`, the offset the store insists on. */
 export function scenarioPayload({ name, entityId, automation, start, end, tracks, labels = [], suggestOptions = null, helpers = [], lanes = [] }) {
@@ -2241,13 +2247,19 @@ export function scenarioPayload({ name, entityId, automation, start, end, tracks
   const events = [];
   const track_shifts = {};
   for (const track of tracks) {
-    if (track.initial) initial_states[track.entity_id] = track.initial;
-    for (const ev of track.events) events.push(ev);
+    const keep = ORIGIN_DOMAINS.has(String(track.entity_id).split(".")[0]);
+    const saved = (ev) => {
+      if (keep || !ev || !("origin" in ev)) return ev;
+      const { origin, ...rest } = ev;
+      return rest;
+    };
+    if (track.initial) initial_states[track.entity_id] = saved(track.initial);
+    for (const ev of track.events) events.push(saved(ev));
     // A shifted track saves the events it parked outside the window too (restoreShift
     // parks them again on load), and its offset and base state.
     const sh = track.shift;
     if (sh) {
-      for (const ev of [...sh.before, ...sh.after]) events.push(ev);
+      for (const ev of [...sh.before, ...sh.after]) events.push(saved(ev));
       track_shifts[track.entity_id] = { offset: sh.offset, base: sh.base ?? null };
     }
   }
@@ -2361,7 +2373,7 @@ export function adoptRecorded(loaded, recorded) {
   }
   const events = loaded.events.map((ev) => (ev.edited ? ev : pool.get(itemKey(ev))?.shift() ?? ev));
   const initial =
-    loaded.initial && recorded.initial && !loaded.initial.edited && stableStringify(loaded.initial) === stableStringify(recorded.initial)
+    loaded.initial && recorded.initial && !loaded.initial.edited && itemKey(loaded.initial) === itemKey(recorded.initial)
       ? recorded.initial
       : loaded.initial;
   return { initial, events, ...(loaded.shift ? { shift: loaded.shift } : {}) };
