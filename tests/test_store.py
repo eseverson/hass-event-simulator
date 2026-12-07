@@ -420,3 +420,33 @@ async def test_bus_events_count_toward_the_stored_total(store: ScenarioStore):
     with patch("custom_components.event_simulator.store.MAX_STORED_EVENTS", 2), pytest.raises(SimulatorError) as err:
         await store.async_save_scenario(_FIELDS({**SCENARIO, "bus_events": BUS_EVENTS}))
     assert err.value.code == "store_full"
+
+
+# ---- chain (#53): dropped automations and edited member configs -------------------------
+
+CHAIN = {
+    "excluded": ["automation.porch_light"],
+    "configs": {"automation.door_light": {"alias": "Door light", "triggers": [], "actions": []}},
+}
+
+
+async def test_chain_round_trips(store: ScenarioStore, hass: HomeAssistant):
+    saved = await store.async_save_scenario(_FIELDS({**SCENARIO, "chain": CHAIN}))
+    reopened = ScenarioStore(hass)
+    await reopened.async_load()
+    assert reopened.get(saved["scenario_id"])["chain"] == CHAIN
+
+
+async def test_scenario_without_chain_loads_unchanged(store: ScenarioStore):
+    saved = await store.async_save_scenario(_FIELDS(SCENARIO))
+    assert "chain" not in store.get(saved["scenario_id"])
+    saved = await store.async_save_scenario(_FIELDS({**SCENARIO, "chain": {}}))
+    assert "chain" not in store.get(saved["scenario_id"])
+
+
+def test_chain_with_too_many_configs_is_refused():
+    configs = {f"automation.a{i}": {} for i in range(26)}
+    with pytest.raises(vol.Invalid):
+        _FIELDS({**SCENARIO, "chain": {"configs": configs}})
+    with pytest.raises(vol.Invalid):
+        _FIELDS({**SCENARIO, "chain": {"excluded": ["not an entity id"]}})

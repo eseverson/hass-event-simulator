@@ -7,7 +7,8 @@ shape `history.async_get_timeline` produces. The events are kept, and sent back 
 `get`, packed (see packed.py): the websocket refuses a message over 4 MiB, and a week of
 a chatty sensor is several times that as a plain list. A scenario saved in Suggest mode
 also keeps its labeled periods and options (`labels`, `suggest_options`); both are
-optional and stored only when present, so older scenarios load unchanged.
+optional and stored only when present, so older scenarios load unchanged. A scenario that replays a chain of interacting automations also keeps
+the chain (`chain`): the automations dropped from it (`excluded`) and each edited member's config (`configs`); optional too.
 """
 
 from __future__ import annotations
@@ -47,6 +48,8 @@ MAX_TOLERANCE = 24 * 3600
 # The sandbox's helper domains and cap (sandbox/helpers.py ENTITY_DOMAINS, MAX_HELPERS; the sandbox is child-only, so not imported here).
 HELPER_DOMAINS = ("trend", "derivative")
 MAX_HELPERS = 20
+# Automations one replay takes (sandbox/engine.py MAX_AUTOMATIONS; the engine is child-only, and websocket.py imports this module, so not imported here).
+MAX_AUTOMATIONS = 25
 
 __all__ = [
     "HELPERS_SCHEMA",
@@ -158,6 +161,14 @@ HELPERS_SCHEMA = vol.All(
     vol.Length(max=MAX_HELPERS),
 )
 
+# The chain of interacting automations a scenario replays: the ones the user dropped from it, and the config of each member they edited.
+_CHAIN = vol.Schema(
+    {
+        vol.Optional("excluded"): [cv.entity_id],
+        vol.Optional("configs"): vol.All({cv.entity_id: dict}, vol.Length(max=MAX_AUTOMATIONS)),
+    }
+)
+
 SCENARIO_FIELDS: dict[vol.Marker, Any] = {
     vol.Required("name"): vol.All(cv.string, vol.Strip, vol.Length(min=1, max=MAX_NAME_LENGTH)),
     vol.Optional("automation_entity_id", default=None): vol.Any(None, cv.entity_id),
@@ -178,9 +189,11 @@ SCENARIO_FIELDS: dict[vol.Marker, Any] = {
     # The lanes' bus events and shifts (#48), sent and stored only when a lane is edited. Each bus event is checked when it is saved, as the events are.
     vol.Optional("bus_events"): list,
     vol.Optional("lane_shifts"): {cv.string: _LANE_SHIFT},
+    # The chain's exclusions and edited configs, stored only when sent non-empty.
+    vol.Optional("chain"): _CHAIN,
 }
 
-_OPTIONAL_KEYS = ("track_shifts", "labels", "suggest_options", "helpers", "bus_events", "lane_shifts")
+_OPTIONAL_KEYS = ("track_shifts", "labels", "suggest_options", "helpers", "bus_events", "lane_shifts", "chain")
 _BODY_KEYS = tuple(
     marker.schema for marker in SCENARIO_FIELDS if marker.schema not in _OPTIONAL_KEYS
 )
