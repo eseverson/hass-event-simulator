@@ -1214,7 +1214,7 @@ class _Replay:
         self._warn(automation, "runaway_loop", message, self.now())
         automation.error = {"code": "runaway_loop", "message": message}
         self.hass.async_create_task(automation.entity.async_turn_off())
-        # Why the entity's methods: homeassistant/components/automation/__init__.py registers `turn_on` and `toggle` as entity services (`component.async_register_entity_service(SERVICE_TURN_ON, None, "async_turn_on")`, the same for `async_toggle`, whose turn-on half calls `async_turn_on`), and its `trigger_service_handler` calls `entity.async_trigger` for each entity the call resolves to, so these are the only places a call naming this automation among others (a list, `all`, an area) reaches it. Only on the sandbox's own entity, in the throwaway child (see the package docstring).
+        # Why the entity's methods: homeassistant/components/automation/__init__.py registers `turn_on` and `toggle` as entity services (`SERVICE_TURN_ON` bound to the entity method `async_turn_on`, `SERVICE_TOGGLE` to `async_toggle`, whose turn-on half calls `async_turn_on`), and its `trigger_service_handler` calls `entity.async_trigger` for each entity the call resolves to, so these are the only places a call naming this automation among others (a list, `all`, an area) reaches it. Only on the sandbox's own entity, in the throwaway child (see the package docstring).
         automation.entity.async_turn_on = automation.entity.async_trigger = _stay_off
 
     def hard_stopping(self) -> None:
