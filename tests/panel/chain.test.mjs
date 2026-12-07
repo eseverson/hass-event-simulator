@@ -30,6 +30,7 @@ import {
   reasonText,
   refusedMembers,
   resultRows,
+  rootView,
   saveMessage,
   scenarioPayload,
   simulateSubscribeMessage,
@@ -639,4 +640,36 @@ test("soloChain without a chain of this root (none yet, another one, an old back
   assert.deepEqual(soloChain({ automations: [{ entity_id: "automation.z" }] }, "automation.a", {}), loneChain("automation.a", {}));
   const bare = soloChain({ automations: [{ entity_id: "automation.a" }] }, "automation.a", {});
   assert.deepEqual(bare, loneChain("automation.a", {}), "no live runs or recorded flag to keep");
+});
+
+test("rootView cuts a chain replay's result to its root at once when Chain goes off: its runs and calls, and the chain its root alone", () => {
+  const chain = {
+    automations: [
+      { entity_id: "automation.a", alias: "Hall motion", config: { alias: "A" }, edited: false, reasons: [] },
+      { entity_id: "automation.b", alias: "Hall clear", config: { alias: "B" }, reasons: [] },
+    ],
+    simulated: [{ entity_id: "timer.hall" }],
+    driven: [{ entity_id: "light.hall" }],
+    live_runs: { "automation.a": ["2026-01-01T08:00:00+00:00"], "automation.b": [] },
+    recorded: true,
+    warnings: [],
+  };
+  const result = {
+    runs: [{ index: 0, automation: 0 }, { index: 1, automation: 1 }, { index: 2, automation: 0 }],
+    calls: [{ t: 1, automation: 0 }, { t: 2, automation: 1 }, { t: 3, automation: null }],
+    warnings: [{ code: "w" }],
+    helperStates: { "timer.hall": [{ at: "x", state: "active" }], "binary_sensor.trend": [{ at: "x", state: "on" }] },
+  };
+  const view = rootView(result, chain);
+  assert.deepEqual(view.result.runs.map((r) => r.index), [0, 2]);
+  assert.deepEqual(view.result.calls.map((c) => c.t), [1], "a kept input's call belongs to no member");
+  assert.deepEqual(Object.keys(view.result.helperStates), ["binary_sensor.trend"], "the chain's simulated helpers go; a suggestion's helper stays");
+  assert.deepEqual(view.result.warnings, result.warnings);
+  assert.deepEqual(view.chain, soloChain(chain, "automation.a", { alias: "A" }));
+  assert.deepEqual(resultRows(view.chain.automations, view.result).map((r) => [r.entity_id, r.before.runs.length]), [["automation.a", 2]], "one Runs row");
+  // A plain replay's result is already the root's.
+  const lone = loneChain("automation.a", {});
+  assert.equal(rootView(result, lone).result, result);
+  assert.equal(rootView(result, lone).chain, lone);
+  assert.deepEqual(rootView(null, chain), { result: null, chain });
 });

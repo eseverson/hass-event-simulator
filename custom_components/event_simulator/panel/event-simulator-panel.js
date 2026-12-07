@@ -925,6 +925,16 @@ export function soloChain(chain, entityId, config) {
   return solo;
 }
 
+/* A shown result and the chain it replayed, cut to the chain's root (#53): its runs and calls, the helper states but the chain's simulated ones, and the chain its root alone (soloChain). What turning Chain off shows at once, marked stale, until the plain replay lands; a plain replay's result is the root's already and comes back as it is. */
+export function rootView(result, chain) {
+  const members = asList(chain?.automations);
+  if (!result || !members.length || (members.length === 1 && !asList(chain.simulated).length)) return { result, chain };
+  const own = (x) => x.automation === 0;
+  const simulated = simulatedIds(chain);
+  const helperStates = Object.fromEntries(Object.entries(result.helperStates || {}).filter(([id]) => !simulated.has(id)));
+  return { result: { ...result, runs: result.runs.filter(own), calls: result.calls.filter(own), helperStates }, chain: soloChain(chain, members[0].entity_id, members[0].config) };
+}
+
 /* The line under the automation picker while the Chain switch is off: what turning it on would add (other automations, else helpers to simulate), or null when the chain is the automation alone with nothing to simulate (or there is no chain yet). */
 export function chainHint(chain) {
   const others = asList(chain?.automations).length - 1;
@@ -4573,11 +4583,25 @@ class EventSimulatorPanel extends Base {
         this._syncChainTracks();
         this._refreshDeviceLanes();
         this._loadCalendars();
+        this._collapseToRoot();
       }
       this._markStale();
     }
     this._updateConfigStatus();
     this._render();
+  }
+
+  /* Chain went off: the shown results collapse at once to the selected automation's own Runs row (rootView), stale until the plain replay lands, rather than keep the chain's rows on screen meanwhile. */
+  _collapseToRoot() {
+    const before = rootView(this._result, this._resultChain);
+    this._result = before.result;
+    this._resultChain = before.chain;
+    if (this._after.result) {
+      const after = rootView(this._after.result, this._after.chain);
+      this._after = { ...this._after, result: after.result, chain: after.chain };
+    }
+    const shown = this._selectedResult().result;
+    if (shown && !shown.runs.some((r) => r.index === this._selectedRun)) this._selectedRun = shown.runs[0]?.index ?? null;
   }
 
   /* The chain when its replay is interacting (more than the root, or helpers to simulate), else
@@ -6919,8 +6943,6 @@ class EventSimulatorPanel extends Base {
     const entities = [];
     if (replay && this._result) {
       for (const [id, states] of Object.entries(this._result.helperStates || {})) {
-        // With Chain off nothing is simulated: a result from before it went off draws no helper rows of its chain.
-        if (!this._chainOn && trackBadge(id, this._resultChain) === "simulated") continue;
         // A simulated helper with a track is drawn on it (#53).
         if (!this._simulatedStates(this._track(id))) entities.push(this._helperRow(scale, id, states));
       }

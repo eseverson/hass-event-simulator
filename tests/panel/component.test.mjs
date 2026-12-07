@@ -230,3 +230,25 @@ test("with Chain off an edit to the root asks for the chain again with only its 
   assert.deepEqual(p._tracks.map((t) => t.entity_id), ["binary_sensor.door", "binary_sensor.window"], "what the edit reads gets a track");
   dispose(p);
 });
+
+test("turning Chain off collapses the shown chain result at once to the selected automation's one Runs row, stale until the plain replay lands (browser glitch 2)", () => {
+  const p = chainPanel();
+  p._memberEdits.set("automation.b", { config: { ...CFG_B, alias: "B edited" }, text: "" });
+  p._markStale();
+  // What the chain replays showed: A's and B's runs, before and after B's edit.
+  const result = { runs: [{ index: 0, automation: 0, started: 1 }, { index: 1, automation: 1, started: 2 }], calls: [], warnings: [], helperStates: { "timer.hall": [] } };
+  p._result = result;
+  p._resultChain = p._chain;
+  p._resultPrint = p._replayPrint("baseline");
+  p._after = { result, chain: p._chain, print: p._replayPrint("after"), error: null, stale: false };
+  p._selectedRun = 1;
+  assert.equal(p._comparison().rows.length, 2, "a row per member, split before and after");
+  p._setChainOn(false);
+  const { rows, after } = p._comparison();
+  assert.deepEqual(rows.map((r) => [r.entity_id, r.before.runs.length]), [["automation.a", 1]], "the root's one Runs row");
+  assert.equal(after, null, "no after lane: only a member was edited");
+  assert.deepEqual(Object.keys(p._result.helperStates), [], "and no simulated helper rows");
+  assert.equal(p._resultStale, true, "marked stale until the plain replay lands");
+  assert.equal(p._selectedRun, 0, "the selected run was B's");
+  dispose(p);
+});
