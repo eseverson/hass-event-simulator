@@ -166,10 +166,12 @@ HELPERS_SCHEMA = vol.All(
     vol.Length(max=MAX_HELPERS),
 )
 
-# The chain of interacting automations a scenario replays: the ones the user dropped from it, and the config of each member they edited.
+# The chain of interacting automations a scenario replays: the ones the user dropped from it, the ones they added by hand, whether it takes in the automations upstream of the root, and the config of each member they edited.
 _CHAIN = vol.Schema(
     {
         vol.Optional("excluded"): vol.All([cv.entity_id], vol.Length(max=MAX_EXCLUDED)),
+        vol.Optional("included"): vol.All([cv.entity_id], vol.Length(max=MAX_EXCLUDED)),
+        vol.Optional("upstream"): cv.boolean,
         vol.Optional("configs"): vol.All({cv.entity_id: dict}, vol.Length(max=MAX_AUTOMATIONS)),
     }
 )
@@ -194,7 +196,7 @@ SCENARIO_FIELDS: dict[vol.Marker, Any] = {
     # The lanes' bus events and shifts (#48), sent and stored only when a lane is edited. Each bus event is checked when it is saved, as the events are.
     vol.Optional("bus_events"): list,
     vol.Optional("lane_shifts"): {cv.string: _LANE_SHIFT},
-    # The chain's exclusions and edited configs, stored only when sent non-empty.
+    # The chain's exclusions, added automations, upstream switch and edited configs, stored only when sent non-empty.
     vol.Optional("chain"): _CHAIN,
 }
 

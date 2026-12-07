@@ -275,8 +275,10 @@ async def async_get_chain(
     end: datetime,
     configs: Mapping[str, dict[str, Any]] | None = None,
     exclude: Collection[str] = (),
+    include: Collection[str] = (),
+    upstream: bool = False,
 ) -> dict[str, Any]:
-    """The chain an edit to `root` sets off over [start, end), and what a replay of it simulates (spec §2): `{automations, simulated, driven, live_runs, recorded, warnings}`; each automation also gives what it `reads`, `fires` and `calls` (rulings R20, R23), and `recorded` says whether the recorder still holds the window (ruling R26, `_holds`).
+    """The chain an edit to `root` sets off over [start, end), and what a replay of it simulates (spec §2): `{automations, upstream_count, simulated, driven, live_runs, recorded, warnings}`; each automation also gives what it `reads`, `fires` and `calls` (rulings R20, R23), and `recorded` says whether the recorder still holds the window (ruling R26, `_holds`). `include` adds automations by hand (each follows its own downstream, one that does not exist is `not_found`), `upstream` takes in the root's ancestors, and `upstream_count` says how many there are; each automation's `role` is `root`, `added`, `downstream` or `upstream`.
 
     `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. With edits the chain is the union of the edited configs' chain and the live configs' (ruling R22, `build_chains`), and a helper either config of a member writes is simulated. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times of the runs a replay starts too, `_live_runs`). Writes are counted from runs whose actions started in the window or up to `RUN_LOOKBACK` before it, and only where they fall in the window; `live_runs` holds only the runs that started in it. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, one whose settings differ from its window-start state gets `helper_config_changed`, and a running timer whose configured duration cannot be read gets `helper_config_uncertain` (see `_async_simulated`).
     """
@@ -290,6 +292,9 @@ async def async_get_chain(
     used = live_configs | edited
     if root not in used:
         raise SimulatorError("not_found", f"No automation {root}")
+    for entity_id in include:
+        if entity_id not in used:
+            raise SimulatorError("not_found", f"No automation {entity_id}")
 
     calls = {entity_id: list(_calls(config)) for entity_id, config in used.items()}
     # The live configs of the edited automations, for the live graph (ruling R22).
@@ -329,7 +334,7 @@ async def async_get_chain(
                 for entity_id, config in live_configs.items()
             }
         )
-    members, reasons, left_out, *_ = build_chains(root, graphs, exclude, MAX_AUTOMATIONS)
+    members, reasons, left_out, roles, upstream_count = build_chains(root, graphs, exclude, MAX_AUTOMATIONS, include=include, upstream=upstream)
 
     def merged(member: str, part: Callable[[Writes], frozenset[str]]) -> frozenset[str]:
         """What the member writes (`part` of its writes) in either config."""
@@ -373,12 +378,14 @@ async def async_get_chain(
         for entity_id in sorted(recorded_writes(member) - simulated_ids - set(members)):
             driven.setdefault(entity_id, []).append(member)
     return {
+        "upstream_count": upstream_count,
         "automations": [
             {
                 "entity_id": member,
                 "alias": _member_alias(live.get(member), used[member], member),
                 "config": used[member],
                 "edited": member in edited,
+                "role": roles[member],
                 "reasons": reasons[member],
                 "reads": sorted(nodes[member].reads),
                 # Ruling R23: what the member fires and calls itself, in either config, so the panel recreates a recorded bus event or on/off of a member only where the sandbox makes it again (a script or scene the member runs would have made it in the member's context too).

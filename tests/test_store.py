@@ -444,6 +444,16 @@ async def test_scenario_without_chain_loads_unchanged(store: ScenarioStore):
     assert "chain" not in store.get(saved["scenario_id"])
 
 
+async def test_scenario_chain_keeps_included_and_upstream(store: ScenarioStore, hass: HomeAssistant):
+    chain = {"excluded": [], "included": ["automation.a"], "upstream": True}
+    saved = await store.async_save_scenario(_FIELDS({**SCENARIO, "chain": chain}))
+    reopened = ScenarioStore(hass)
+    await reopened.async_load()
+    assert reopened.get(saved["scenario_id"])["chain"] == chain
+    with pytest.raises(vol.Invalid):
+        _FIELDS({**SCENARIO, "chain": {"included": ["not an entity id"]}})
+
+
 def test_chain_with_too_many_configs_is_refused():
     configs = {f"automation.a{i}": {} for i in range(26)}
     with pytest.raises(vol.Invalid):

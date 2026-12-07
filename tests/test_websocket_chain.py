@@ -57,7 +57,7 @@ async def test_chain_command_returns_chain(hass: HomeAssistant, setup, hass_ws_c
 
     assert msg["success"], msg
     result = msg["result"]
-    assert set(result) == {"automations", "simulated", "driven", "live_runs", "recorded", "warnings"}
+    assert set(result) == {"automations", "upstream_count", "simulated", "driven", "live_runs", "recorded", "warnings"}
     assert [item["entity_id"] for item in result["automations"]] == ["automation.a", "automation.b"]
     assert [item["entity_id"] for item in result["simulated"]] == ["input_boolean.presence"]
 
@@ -81,6 +81,24 @@ async def test_chain_command_excludes(hass: HomeAssistant, setup, hass_ws_client
 
     assert msg["success"], msg
     assert [item["entity_id"] for item in msg["result"]["automations"]] == ["automation.a"]
+
+
+async def test_chain_command_includes_and_upstream(hass: HomeAssistant, setup, hass_ws_client):
+    client = await hass_ws_client(hass)
+
+    msg = await _call(client, {"type": "event_simulator/chain", "entity_id": "automation.b", **window()})
+    assert msg["success"], msg
+    assert [item["entity_id"] for item in msg["result"]["automations"]] == ["automation.b"]
+    assert msg["result"]["upstream_count"] == 1
+
+    msg = await _call(client, {"type": "event_simulator/chain", "entity_id": "automation.b", **window(), "upstream": True})
+    assert [(item["entity_id"], item["role"]) for item in msg["result"]["automations"]] == [("automation.b", "root"), ("automation.a", "upstream")]
+
+    msg = await _call(client, {"type": "event_simulator/chain", "entity_id": "automation.b", **window(), "include": ["automation.a"]})
+    assert [(item["entity_id"], item["role"]) for item in msg["result"]["automations"]] == [("automation.b", "root"), ("automation.a", "added")]
+
+    msg = await _call(client, {"type": "event_simulator/chain", "entity_id": "automation.b", **window(), "include": ["automation.nope"]})
+    assert msg["error"]["code"] == "not_found"
 
 
 async def test_chain_command_refuses_a_bad_yaml_config(hass: HomeAssistant, setup, hass_ws_client):

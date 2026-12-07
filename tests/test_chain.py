@@ -463,7 +463,7 @@ async def test_chain_simulates_root_own_helpers_with_no_other_member(hass: HomeA
     result = await async_get_chain(hass, "automation.cooldown", *window())
 
     assert result["automations"] == [
-        {"entity_id": "automation.cooldown", "alias": "COOLDOWN", "config": cooldown, "edited": False, "reasons": [], "reads": ["binary_sensor.door", "timer.cooldown"], "fires": [], "calls": []}
+        {"entity_id": "automation.cooldown", "alias": "COOLDOWN", "config": cooldown, "edited": False, "role": "root", "reasons": [], "reads": ["binary_sensor.door", "timer.cooldown"], "fires": [], "calls": []}
     ]
     assert result["simulated"] == [
         {"entity_id": "timer.cooldown", "domain": "timer", "config": {"name": "Cooldown", "duration": "0:10:00", "restore": True}, "written_by": ["automation.cooldown"]}
@@ -668,6 +668,60 @@ async def test_chain_edited_config_brings_in_new_readers(hass: HomeAssistant):
     assert [item["reads"] for item in result["automations"]] == [["binary_sensor.door"], ["input_boolean.new"], ["input_boolean.new"]]
     assert [item["entity_id"] for item in result["simulated"]] == ["input_boolean.new", "input_boolean.old"]
     assert result["live_runs"] == {"automation.a": [], "automation.d": [], "automation.draft": []}
+
+
+async def abc_live(hass: HomeAssistant) -> dict[str, dict[str, Any]]:
+    """The issue's A, B, C live: A turns the boolean on and starts the timer, B (timer finished) turns the boolean off, C reads the boolean."""
+    a = automation("a", [on("binary_sensor.motion")], [turn_on("input_boolean.evening"), {"action": "timer.start", "target": {"entity_id": "timer.hall"}}])
+    b = automation("b", [{"trigger": "event", "event_type": "timer.finished", "event_data": {"entity_id": "timer.hall"}}], [{"action": "input_boolean.turn_off", "target": {"entity_id": "input_boolean.evening"}}])
+    c = automation("c", [{"trigger": "state", "entity_id": "input_boolean.evening", "to": "off"}], [turn_on("light.x", "light")])
+    await setup(hass, [a, b, c], input_boolean={"evening": {}}, timer={"hall": {"duration": 60}})
+    return {"a": a, "b": b, "c": c}
+
+
+async def test_async_get_chain_includes_and_reports_roles(hass: HomeAssistant):
+    await abc_live(hass)
+
+    result = await async_get_chain(hass, "automation.c", *window(), include=["automation.a"])
+
+    assert [(item["entity_id"], item["role"]) for item in result["automations"]] == [("automation.c", "root"), ("automation.a", "added"), ("automation.b", "downstream")]
+    assert "timer.hall" in {item["entity_id"] for item in result["simulated"]}
+
+
+async def test_async_get_chain_upstream(hass: HomeAssistant):
+    await abc_live(hass)
+
+    result = await async_get_chain(hass, "automation.c", *window(), upstream=True)
+    plain = await async_get_chain(hass, "automation.c", *window())
+
+    roles = {item["entity_id"]: item["role"] for item in result["automations"]}
+    assert roles == {"automation.c": "root", "automation.a": "upstream", "automation.b": "upstream"}
+    assert result["upstream_count"] == 2
+    assert [item["entity_id"] for item in plain["automations"]] == ["automation.c"]
+    assert plain["upstream_count"] == 2
+    assert plain["automations"][0]["role"] == "root"
+
+
+async def test_async_get_chain_upstream_survives_an_edit_that_cuts_the_link(hass: HomeAssistant):  # ruling R22
+    live = await abc_live(hass)
+    edited = automation("a", [on("binary_sensor.motion")], [{"action": "timer.start", "target": {"entity_id": "timer.hall"}}])
+    assert edited != live["a"]
+
+    result = await async_get_chain(hass, "automation.c", *window(), upstream=True, configs={"automation.a": edited})
+
+    roles = {item["entity_id"]: item["role"] for item in result["automations"]}
+    assert roles["automation.a"] == "upstream"
+    assert result["upstream_count"] == 2  # the first (edited) graph: A still feeds B through the timer
+
+
+async def test_async_get_chain_include_unknown_is_not_found(hass: HomeAssistant):
+    await abc_live(hass)
+
+    with pytest.raises(SimulatorError) as err:
+        await async_get_chain(hass, "automation.c", *window(), include=["automation.nope"])
+
+    assert err.value.code == "not_found"
+    assert "automation.nope" in str(err.value)
 
 
 async def test_chain_keeps_the_members_an_edit_no_longer_reaches(hass: HomeAssistant):  # ruling R22

@@ -198,6 +198,9 @@ async def ws_bus_events(hass, connection, msg: dict[str, Any]) -> None:
         # The panel's edited configs, by automation entity id: a config dict or YAML text.
         vol.Optional("configs", default=dict): {cv.entity_id: vol.Any(dict, str)},
         vol.Optional("exclude", default=list): vol.All([cv.entity_id], vol.Length(max=MAX_EXCLUDED)),
+        # Automations added to the chain by hand, and whether it takes in the root's ancestors too.
+        vol.Optional("include", default=list): vol.All([cv.entity_id], vol.Length(max=MAX_EXCLUDED)),
+        vol.Optional("upstream", default=False): cv.boolean,
     }
 )
 @websocket_api.async_response
@@ -205,7 +208,7 @@ async def ws_bus_events(hass, connection, msg: dict[str, Any]) -> None:
 async def ws_chain(hass, connection, msg: dict[str, Any]) -> None:
     """The chain of automations an edit to `entity_id` sets off over the window, and what a replay of it simulates (`chain.async_get_chain`, up to `history.MAX_WINDOW` long).
 
-    A chain with more simulated helpers than the sandbox takes (`MAX_SIMULATED`) is refused with `too_many_simulated`, since the replay of it would be.
+    `include` adds automations to the chain by hand (an unknown one is `not_found`) and `upstream` takes in the automations that feed `entity_id`. A chain with more simulated helpers than the sandbox takes (`MAX_SIMULATED`) is refused with `too_many_simulated`, since the replay of it would be.
     """
     configs = {
         entity_id: await hass.async_add_executor_job(parse_automation_yaml, config) if isinstance(config, str) else config
@@ -218,6 +221,8 @@ async def ws_chain(hass, connection, msg: dict[str, Any]) -> None:
         dt_util.as_utc(msg["end"]),
         configs=configs,
         exclude=msg["exclude"],
+        include=msg["include"],
+        upstream=msg["upstream"],
     )
     if (count := len(found["simulated"])) > MAX_SIMULATED:
         raise SimulatorError(
