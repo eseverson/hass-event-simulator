@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
@@ -496,6 +498,26 @@ async def test_chain_reports_driven_entities_and_live_runs(hass: HomeAssistant, 
     assert result["live_runs"] == {"automation.a": runs[1:], "automation.b": runs[1:]}
     assert result["driven"] == [{"entity_id": "light.hall", "written_by": ["automation.a"]}, {"entity_id": "light.porch", "written_by": ["automation.b"]}]
     assert [item["entity_id"] for item in result["simulated"]] == ["input_boolean.x"]
+
+
+async def test_chain_counts_writes_of_a_run_that_started_before_the_window(hass: HomeAssistant, freezer: FrozenDateTimeFactory, start: datetime, lights: None):
+    """A's run starts five minutes before the window and waits ten, then turns light.hall on inside it: light.hall is driven, though the run is no live run of the window."""
+    a = automation("a", [on("input_boolean.trigger")], [{"delay": {"minutes": 10}}, turn_on("light.hall", "light")])
+    await setup(hass, [a], input_boolean={"trigger": {}})
+    freezer.move_to(start - timedelta(minutes=5))
+    # Not `user_turns`: blocking until done would wait out the delay, which only the clock below ends. The run schedules its delay as it fires automation_triggered, so the clock moves only once it has.
+    triggered = asyncio.Event()
+    hass.bus.async_listen_once("automation_triggered", callback(lambda _event: triggered.set()))
+    await hass.services.async_call("input_boolean", "turn_on", {"entity_id": "input_boolean.trigger"}, blocking=True)
+    await triggered.wait()
+    freezer.tick(timedelta(minutes=10))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    result = await chain_after_window(hass, freezer, start, "automation.a")
+
+    assert result["driven"] == [{"entity_id": "light.hall", "written_by": ["automation.a"]}]
+    assert result["live_runs"] == {"automation.a": []}
 
 
 async def test_chain_reads_written_entities_across_chunks(

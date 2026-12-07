@@ -45,6 +45,8 @@ _GENERIC_SERVICES = frozenset({"turn_on", "turn_off", "toggle"})
 _GENERIC_HELPERS = frozenset({"input_boolean"})
 # Target keys that name registry items rather than entities.
 _REGISTRY_KEYS = ("area_id", "device_id", "floor_id", "label_id")
+# How long before the window a run may have started and still count for what it wrote inside the window (a `delay`, a `wait_for_trigger`): its writes there are the chain's, though it is no live run of the window.
+RUN_LOOKBACK = timedelta(hours=24)
 # A window one microsecond long: its start states, without reading the window's changes.
 _INSTANT = timedelta(microseconds=1)
 
@@ -182,7 +184,7 @@ async def async_get_chain(
 ) -> dict[str, Any]:
     """The chain an edit to `root` sets off over [start, end), and what a replay of it simulates (spec §2): `{automations, simulated, driven, live_runs, warnings}`.
 
-    `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times). Only runs whose actions started in the window count: what a run that started before it wrote is not seen. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, and one whose settings differ from its window-start state gets `helper_config_changed`.
+    `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times). Writes are counted from runs whose actions started in the window or up to `RUN_LOOKBACK` before it, and only where they fall in the window; `live_runs` holds only the runs that started in it. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, and one whose settings differ from its window-start state gets `helper_config_changed`.
     """
     start, end = dt_util.as_utc(start), dt_util.as_utc(end)
     check_window(start, end)
@@ -257,7 +259,9 @@ async def async_get_chain(
         ],
         "simulated": simulated,
         "driven": [{"entity_id": entity_id, "written_by": writers} for entity_id, writers in sorted(driven.items())],
-        "live_runs": {member: [dt_util.utc_from_timestamp(started).isoformat() for _, started in runs_of.get(member, ())] for member in members},
+        "live_runs": {
+            member: [dt_util.utc_from_timestamp(started).isoformat() for _, started in runs_of.get(member, ()) if started >= start.timestamp()] for member in members
+        },
         "warnings": warnings,
     }
 
@@ -312,10 +316,10 @@ def _settings(domain: str, state: str, attributes: Mapping[str, Any]) -> dict[st
 
 
 def _read_runs(hass: HomeAssistant, start: datetime, end: datetime, wanted: Collection[str]) -> tuple[list[tuple[str, bytes, float]], dict[bytes, set[str]]]:
-    """Recorder executor: the window's automation runs (`read_window_runs`), and what the runs of the `wanted` automations wrote in it."""
+    """Recorder executor: the automation runs that started in the window or up to `RUN_LOOKBACK` before it (`read_window_runs`), and what the runs of the `wanted` automations wrote in the window."""
     try:
         with session_scope(hass=hass, read_only=True) as session:
-            runs = read_window_runs(session, start, end)
+            runs = read_window_runs(session, start - RUN_LOOKBACK, end)
             written = read_context_writes(session, [context_id for entity_id, context_id, _ in runs if entity_id in wanted], start, end)
     except SQLAlchemyError as err:
         raise _recorder_failed(err) from err
