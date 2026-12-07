@@ -4,7 +4,7 @@ Runs in the child process (see `__main__.py`), never in the live Home Assistant;
 
 The scenario carries either `automation` (one config) or `automations` (a list of up to `MAX_AUTOMATIONS` configs, for validating many candidates against one timeline at the cost of one boot). Unless the scenario sets `interacting`, every service call is only recorded, so automations replayed together cannot affect each other: each runs as it would alone, with its own mode, its own entity (the own-entity handling below applies to each) and its own id (one without an id, or repeating an earlier one, gets `DEFAULT_AUTOMATION_ID` plus its index).
 
-With `interacting: true` (only with `automations`) the automations are a chain that affects each other, and the scenario's optional `simulated` (`[{entity_id, domain, config}]`: the `input_*`, `counter` and `timer` helpers the chain writes, each with its YAML config; see `simulated.py`) run as Home Assistant's own integrations. A call to a simulated helper's domain, an `automation.turn_on` / `turn_off` / `toggle` / `trigger`, or a `homeassistant.turn_on` / `turn_off` / `toggle` naming a simulated entity or one of the automations (the chain's automation entities are simulated too) is then executed by its own handler after it is recorded (see `_Replay.executes`; a `reload` never is, nor a service the helper lacks, such as the `timer.turn_off` a `homeassistant.turn_off` naming a timer makes here, which live HA skips), so A's `timer.start` runs the timer whose `timer.finished` triggers B; every other call is still only recorded. Only a simulated helper's own integration writes its state, so a recorded change of it in `events` is an `invalid_scenario`. `interacting` without `automations`, or `simulated` without `interacting`, is an `invalid_scenario` too.
+With `interacting: true` (only with `automations`) the automations are a chain that affects each other, and the scenario's optional `simulated` (`[{entity_id, domain, config}]`: the `input_*`, `counter` and `timer` helpers the chain writes, each with its YAML config; see `simulated.py`) run as Home Assistant's own integrations. A call to a simulated helper's domain, an `automation.turn_on` / `turn_off` / `toggle` / `trigger`, or a `homeassistant.turn_on` / `turn_off` / `toggle` whose target reaches a simulated entity or one of the automations, named or through its `area_id` / `device_id` / `floor_id` / `label_id` (resolved through the sandbox's registries from the scenario's snapshot, by Home Assistant's own target resolution; the chain's automation entities are simulated too) is then executed by its own handler after it is recorded (see `_Replay.executes`; a `reload` never is, nor a service the helper lacks, such as the `timer.turn_off` a `homeassistant.turn_off` naming a timer makes here, which live HA skips), so A's `timer.start` runs the timer whose `timer.finished` triggers B; every other call is still only recorded. Only a simulated helper's own integration writes its state, so a recorded change of it in `events` is an `invalid_scenario`. `interacting` without `automations`, or `simulated` without `interacting`, is an `invalid_scenario` too.
 
 The recorded changes of simulated helpers that are kept as inputs (a person's, or an automation's outside the chain) come in `simulated_inputs` instead: `[{at, entity_id, state, attributes, user_id?}]`, at most `MAX_SIMULATED_INPUTS`, each naming a simulated helper (else an `invalid_scenario`), sent unpacked because the packed `events` format keeps only state and attributes. Each is applied at its `at` as the service call a dashboard makes to produce it (`simulated.input_call`: `turn_on` / `turn_off`, `set_value`, `select_option`, `set_datetime`, `press`, or a timer's `start` for the time left to its recorded `finishes_at`, `pause` or `cancel`), in a context carrying its `user_id`, so a condition on `trigger.to_state.context.user_id` sees the person. Home Assistant's entity services refuse a user id they do not know, so each one named is written into the sandbox's temporary auth store before boot, as an administrator without credentials (see `_write_users`). The call is recorded like any other (`executed: true`, `run: null`, and `automation: null`). One that no call produces (an `unknown` state), or that the helper refuses (a value outside today's `min` / `max`, an option it no longer has), is skipped with a `simulated_input_skipped` warning, and one outside the window with `event_outside_window`; the replay goes on. `script.*` calls are only recorded, as without `interacting`, so the chain does not continue through a script: the first call that would run each script (`script.<name>`, `script.turn_on` / `toggle`) gets a `chain_through_script` warning naming the script and the automation calling it.
 
@@ -92,6 +92,7 @@ from homeassistant.const import (
 from homeassistant.core import (
     Context,
     HomeAssistant,
+    ServiceCall,
     ServiceRegistry,
     SupportsResponse,
     valid_entity_id,
@@ -1360,15 +1361,27 @@ class _Replay:
         by_domain: dict[str, list[scenario_simulated.Simulated]] = {}
         for entry in self.scenario.simulated:
             by_domain.setdefault(entry.domain, []).append(entry)
+        # Where the removed entries put their entities (area, device, labels, hidden, category), carried over to the YAML helpers' own so a service target by area, device or label still reaches them (see `_targeted_entity_ids`).
+        placement: dict[str, dict[str, Any]] = {}
         for domain, entries in by_domain.items():
             for entry in entries:
-                if registry.async_get(entry.entity_id) is not None:
+                if (existing := registry.async_get(entry.entity_id)) is not None:
+                    placement[entry.entity_id] = {
+                        "area_id": existing.area_id,
+                        "device_id": existing.device_id,
+                        "labels": set(existing.labels),
+                        "hidden_by": existing.hidden_by,
+                        "entity_category": existing.entity_category,
+                    }
                     registry.async_remove(entry.entity_id)
                 hass.states.async_remove(entry.entity_id)
             loaded = await async_setup_component(hass, domain, {domain: {entry.object_id: entry.config for entry in entries}})
             if missing := [entry.entity_id for entry in entries if hass.states.get(entry.entity_id) is None]:
                 reason = "see the log warnings" if loaded else f"the {domain} integration did not set up, see the log warnings"
                 raise ScenarioError("helper_failed", f"simulated {', '.join(missing)} did not set up: {reason}")
+            for entry in entries:
+                if (fields := placement.get(entry.entity_id)) is not None and registry.async_get(entry.entity_id) is not None:
+                    registry.async_update_entity(entry.entity_id, **{key: value for key, value in fields.items() if value})
 
     async def _settle_helpers(self) -> None:
         """Let the helpers take in the seeded states, then record each one's state, and each simulated helper's, from here on (`helper_states`)."""
@@ -1574,7 +1587,7 @@ class _Replay:
             _LOGGER.exception("Stopping the sandbox Home Assistant failed")
 
     def executes(self, domain: str, service: str, data: dict[str, Any], target: dict[str, Any] | None) -> bool:
-        """Whether a call runs Home Assistant's own handler after it is recorded: only in an interacting replay, for a call to a simulated helper's domain, an `automation.*` call acting on automations, and a `homeassistant.turn_on` / `turn_off` / `toggle` naming a simulated entity or a replayed automation's own entity (the per-domain calls its handler makes go through this same rule).
+        """Whether a call runs Home Assistant's own handler after it is recorded: only in an interacting replay, for a call to a simulated helper's domain, an `automation.*` call acting on automations, and a `homeassistant.turn_on` / `turn_off` / `toggle` whose resolved target (named, or through area, device, floor or label) holds a simulated entity or a replayed automation's own entity (the per-domain calls its handler makes go through this same rule).
 
         Never a `reload`: it would reload the domain from YAML the sandbox does not have, removing its helpers.
         """
@@ -1585,8 +1598,20 @@ class _Replay:
         if domain == "automation":
             return service in _SELF_SERVICES and not (service != "turn_off" and self._names_only_runaways(data, target))
         if domain == "homeassistant" and service in _GENERIC_SERVICES:
-            return any(entity_id in self._simulated_ids or entity_id in self._by_entity_id for entity_id in _entity_ids(data, target))
+            return any(entity_id in self._simulated_ids or entity_id in self._by_entity_id for entity_id in self._targeted_entity_ids(data, target))
         return False
+
+    def _targeted_entity_ids(self, data: dict[str, Any], target: dict[str, Any] | None) -> set[str]:
+        """The entities a call reaches: the ones it names plus those its `area_id` / `device_id` / `floor_id` / `label_id` resolve to through the sandbox's registries (the scenario's snapshot), by Home Assistant's own target resolution, so the hidden and entity-category rules are its own."""
+        ids = set(_entity_ids(data, target))
+        if not any(key in source for source in (data, target or {}) for key in ("area_id", "device_id", "floor_id", "label_id")) or self.hass is None:
+            return ids
+        selector = {key: value for key in ("entity_id", "device_id", "area_id", "floor_id", "label_id") if (value := (target or {}).get(key, data.get(key))) is not None}
+        try:
+            ids |= {entity_id.lower() for entity_id in _resolve_target(self.hass, selector)}
+        except Exception:  # noqa: BLE001 - a malformed target is only recorded, as before
+            _LOGGER.debug("Could not resolve the target %s", selector, exc_info=True)
+        return ids
 
     def _names_only_runaways(self, data: dict[str, Any], target: dict[str, Any] | None) -> bool:
         """Whether a call names automations turned off for running away (see `_stop_runaway`) and nothing else: entity ids only, no `all` and no area, device, floor or label."""
@@ -1897,6 +1922,19 @@ def _entity_ids(data: dict[str, Any], target: dict[str, Any] | None) -> list[str
         items = value.split(",") if isinstance(value, str) else value if isinstance(value, list) else []
         ids.extend(item.strip().lower() for item in items if isinstance(item, str))
     return ids
+
+
+def _resolve_target(hass: HomeAssistant, selector: dict[str, Any]) -> set[str]:
+    """Every entity id a service target selects (named, or reached by area, device, floor or label), by Home Assistant's own resolver: `helpers.target` on current releases (2026.2 and later), `helpers.service` before that."""
+    try:
+        from homeassistant.helpers.target import TargetSelectorData, async_extract_referenced_entity_ids
+    except ImportError:
+        from homeassistant.helpers.service import async_extract_referenced_entity_ids
+
+        selected = async_extract_referenced_entity_ids(hass, ServiceCall(hass, "homeassistant", "turn_on", selector), False)
+    else:
+        selected = async_extract_referenced_entity_ids(hass, TargetSelectorData(selector), False)
+    return {*selected.referenced, *selected.indirectly_referenced}
 
 
 def _json_safe(value: Any) -> Any:

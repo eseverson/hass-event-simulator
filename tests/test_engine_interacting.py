@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import area_registry as ar, entity_registry as er
 import pytest
 
 from custom_components.event_simulator import history
@@ -681,3 +681,46 @@ def test_script_calls_without_interacting_are_not_warned_about(results):
     assert result["error"] is None, result["error"]
     assert runs(result) == [(at(60), 0), (at(120), 0), (at(180), 1)]
     assert "chain_through_script" not in codes(result)
+
+
+async def area_call_result(hass: HomeAssistant, held: list[str]) -> dict[str, Any]:
+    """A turns off, by area, the `hall` area, which holds `held` (registered entities); C follows the boolean going off."""
+    area = ar.async_get(hass).async_create("Hall")
+    ent_reg = er.async_get(hass)
+    for entity_id in held:
+        domain, object_id = entity_id.split(".")
+        ent_reg.async_get_or_create(domain, "test", object_id, suggested_object_id=object_id)
+        ent_reg.async_update_entity(entity_id, area_id=area.id)
+    by_area = {
+        "id": "a",
+        "alias": "A hall off",
+        "triggers": [{"trigger": "state", "entity_id": PIR, "to": "on"}],
+        "actions": [{"action": "homeassistant.turn_off", "target": {"area_id": area.id}}],
+    }
+    built = interacting(
+        [by_area, AUTOMATION_C],
+        SIMULATED[:1],
+        initial_states={PIR: {"state": "off"}, PRESENCE: {"state": "on", "attributes": {"friendly_name": "Evening presence"}}},
+        events=[change(60, PIR, "on")],
+    )
+    built["registry"] = history.async_registry_snapshot(hass, built["automations"][0], [PIR, PRESENCE, *held])
+    code, result, stderr = await asyncio.get_running_loop().run_in_executor(None, run_child, built)
+    assert code == 0, stderr[-4000:]
+    assert result["error"] is None, result["error"]
+    return result
+
+
+async def test_homeassistant_call_by_area_executes_for_simulated_boolean(hass: HomeAssistant):
+    result = await area_call_result(hass, [PRESENCE, "light.hall_lamp"])
+    assert states(result, PRESENCE) == ["on", "off"]
+    assert runs(result) == [(at(60), 0), (at(60), 1)]
+    (call,) = [call for call in result["service_calls"] if call["domain"] == "homeassistant"]
+    assert call["executed"] is True
+
+
+async def test_homeassistant_call_by_area_without_simulated_entities_is_recorded_only(hass: HomeAssistant):
+    result = await area_call_result(hass, ["light.hall_lamp"])
+    assert states(result, PRESENCE) == ["on"]
+    assert runs(result) == [(at(60), 0)]
+    (call,) = [call for call in result["service_calls"] if call["domain"] == "homeassistant"]
+    assert call["executed"] is False
