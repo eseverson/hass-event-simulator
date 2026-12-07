@@ -5649,7 +5649,7 @@ class EventSimulatorPanel extends Base {
   }
 
   _prints() {
-    const parts = [this._entityId, this._window.start, this._window.end, this._labels, this._mode, this._tolerance, this._replayHelpers, this._chain, this._chainEdits, this._chainExclude, ...this._tracks.flatMap((t) => [t.entity_id, t.initial, t.events, t.shift]), ...this._lanes.flatMap((l) => [l.id, l.events])];
+    const parts = [this._entityId, this._automation, this._window.start, this._window.end, this._labels, this._mode, this._tolerance, this._replayHelpers, this._chain, this._chainEdits, this._chainExclude, ...this._tracks.flatMap((t) => [t.entity_id, t.initial, t.events, t.shift]), ...this._lanes.flatMap((l) => [l.id, l.events])];
     const c = this._printCache;
     if (!c || c.parts.length !== parts.length || c.parts.some((x, i) => x !== parts[i]) || c.config !== this._runConfig()) {
       const payload = this._payload();
@@ -6439,9 +6439,8 @@ class EventSimulatorPanel extends Base {
     const own = left ? ` ${left} recorded change${left === 1 ? " the chain makes itself is" : "s the chain makes itself are"} left out.` : "";
     // With an edit it replays twice (#53); a dropped member's edit waits until it is back.
     const configs = this._editedMembers().length;
-    const twice = configs
-      ? ` It replays twice, with the automations as they are in Home Assistant and with ${configs === 1 ? "the edited config" : `the ${configs} edited configs`}, and marks what changed.`
-      : "";
+    const as = this._automation.suggested ? "with the suggestion as suggested" : "with the automations as they are in Home Assistant";
+    const twice = configs ? ` It replays twice, ${as} and with ${configs === 1 ? "the edited config" : `the ${configs} edited configs`}, and marks what changed.` : "";
     return `Replays ${members > 1 ? `a chain of ${members} automations against ` : ""}${events} state change${events === 1 ? "" : "s"} on ${this._tracks.length} track${this._tracks.length === 1 ? "" : "s"}${fired}${what.length ? `, with ${what.join(" and ")}` : ""}${this._autoRun ? ", after every change" : ""}.${twice}${own} ${calls}`;
   }
 
@@ -7125,6 +7124,15 @@ class EventSimulatorPanel extends Base {
     return trackBadge(track.entity_id, this._replayChain()) === "simulated" ? states : null;
   }
 
+  /* Whether a simulated helper's states differ between the two replays, cached on them. */
+  _changedByEdit(entityId, base, edited) {
+    const c = (this._editDiffs ||= new Map()).get(entityId);
+    if (c?.base === base && c.edited === edited) return c.value;
+    const value = helperDivergence({ initial: null, events: base }, edited, this._window.start, this._window.end).length > 0;
+    this._editDiffs.set(entityId, { base, edited, value });
+    return value;
+  }
+
   /* The same helper's states in the replay with the edits, when that is compared (#53), or null. */
   _afterStates(track) {
     if (!this._simulatedStates(track)) return null;
@@ -7175,7 +7183,7 @@ class EventSimulatorPanel extends Base {
     const dropped = interacting && view.segments ? droppedChanges(view, interacting, this._window.start) : null;
     if (dropped?.size) meta += ` · ${dropped.size} made by the chain itself`;
     if (sim) meta += ` · ${Math.max(0, helperLane(sim, this._window.start, this._window.end).length - 1)} in the sandbox`;
-    if (edited) meta += helperDivergence({ initial: null, events: base }, edited, this._window.start, this._window.end).length ? " · changed by the edit" : " · same with the edit";
+    if (edited) meta += this._changedByEdit(track.entity_id, base, edited) ? " · changed by the edit" : " · same with the edit";
     const height = view.numeric ? NUMERIC_H : sim ? DISCRETE_H + GHOST_H * (edited ? 2 : 1) : DISCRETE_H;
     let body = "";
     if (view.segments) {
