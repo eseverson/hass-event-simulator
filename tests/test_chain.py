@@ -282,6 +282,34 @@ def test_build_chains_upstream_count_from_first_graph():  # ruling R22
     assert result.upstream_count == 0
 
 
+def test_build_chain_upstream_walks_through_a_loop_member():
+    nodes = {
+        "automation.root": node(("input_boolean.l",), writes(entities={"input_boolean.r"})),
+        "automation.l": node(("input_boolean.r", "input_boolean.y"), writes(entities={"input_boolean.l"})),
+        "automation.y": node((), writes(entities={"input_boolean.y"})),
+    }
+
+    result = build_chain("automation.root", nodes, (), upstream=True)
+
+    assert result.members == ["automation.root", "automation.l", "automation.y"]
+    assert result.roles == {"automation.root": "root", "automation.l": "downstream", "automation.y": "upstream"}
+    assert result.upstream_count == 1
+
+
+def test_build_chain_ignores_an_include_of_the_root_or_of_an_unknown_automation_and_repeats():
+    result = build_chain("automation.c", ABC_NODES, (), include=("automation.c", "automation.nope", "automation.unrelated", "automation.unrelated"))
+
+    assert result.members == ["automation.c", "automation.unrelated"]
+    assert result.roles["automation.unrelated"] == "added"
+
+
+def test_build_chain_cap_cuts_added_automations_in_order():
+    result = build_chain("automation.c", ABC_NODES, (), cap=2, include=("automation.unrelated", "automation.a"))
+
+    assert result.members == ["automation.c", "automation.unrelated"]
+    assert result.left_out == ["automation.a", "automation.b"]
+
+
 # The probe of ruling R22: A turns input_boolean.evening on, which B reads; the edit retargets A's write to input_boolean.other.
 LIVE_A = {"triggers": [{"trigger": "state", "entity_id": "binary_sensor.pir", "to": "on"}], "actions": [{"action": "input_boolean.turn_on", "target": {"entity_id": "input_boolean.evening"}}]}
 EDITED_A = {"triggers": LIVE_A["triggers"], "actions": [{"action": "input_boolean.turn_on", "target": {"entity_id": "input_boolean.other"}}]}
@@ -704,14 +732,14 @@ async def test_async_get_chain_upstream(hass: HomeAssistant):
 
 async def test_async_get_chain_upstream_survives_an_edit_that_cuts_the_link(hass: HomeAssistant):  # ruling R22
     live = await abc_live(hass)
-    edited = automation("a", [on("binary_sensor.motion")], [{"action": "timer.start", "target": {"entity_id": "timer.hall"}}])
+    edited = automation("a", [on("binary_sensor.motion")], [turn_on("light.x", "light")])
     assert edited != live["a"]
 
     result = await async_get_chain(hass, "automation.c", *window(), upstream=True, configs={"automation.a": edited})
 
     roles = {item["entity_id"]: item["role"] for item in result["automations"]}
-    assert roles["automation.a"] == "upstream"
-    assert result["upstream_count"] == 2  # the first (edited) graph: A still feeds B through the timer
+    assert roles["automation.a"] == "upstream"  # from the live graph
+    assert result["upstream_count"] == 1  # the edited graph's: only B feeds C
 
 
 async def test_async_get_chain_include_unknown_is_not_found(hass: HomeAssistant):

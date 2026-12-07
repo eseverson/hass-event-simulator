@@ -151,7 +151,7 @@ def build_chain(
 ) -> ChainResult:
     """The chain from `root` (one of `nodes`): `ChainResult(members, reasons, left_out, roles, upstream_count)`.
 
-    A links to B when A writes an entity B reads (`reads`), fires an event type B has an event trigger on whose `event_data` it can match (`event`), writes a timer B has a `timer.*` event trigger on, for that timer or for any (`timer_event`), or calls `automation.*` on B (`calls`). Members are found breadth-first from the root and the `include`d automations (added by hand, in the given order, right after the root; one that is not in `nodes` or is in `exclude` is ignored), an automation's links in entity id order, never through `exclude` (the root is never excluded, and `exclude` beats `include`). With `upstream`, the root's ancestors follow (the automations with a link into the root, and theirs in turn, nearest first, never through `exclude` or a downstream member); `upstream_count` is how many there are, with `upstream` or not. Past `cap` the rest is `left_out`, upstream members first. `roles` says why each member is in: `root`, `added`, `downstream` or `upstream`. A member's reasons are the links into it from the other members that are not upstream, in member order: `{"kind", "entity_id" | "event_type", "written_by"}` (a `timer_event` has both); the root has none, an added one starts with `{"kind": "added"}`, and an upstream member's are its links out into members, each with `"read_by"`: the member it feeds.
+    A links to B when A writes an entity B reads (`reads`), fires an event type B has an event trigger on whose `event_data` it can match (`event`), writes a timer B has a `timer.*` event trigger on, for that timer or for any (`timer_event`), or calls `automation.*` on B (`calls`). Members are found breadth-first from the root and the `include`d automations (added by hand, in the given order, right after the root; one that is not in `nodes` or is in `exclude` is ignored), an automation's links in entity id order, never through `exclude` (the root is never excluded, and `exclude` beats `include`). With `upstream`, the root's ancestors follow (the automations with a link into the root, and theirs in turn, nearest first, never through `exclude`; a downstream member the walk reaches is passed through, so its ancestors count, but it is not itself upstream); `upstream_count` is how many upstream members there are, with `upstream` or not. Past `cap` the rest is `left_out`, upstream members first. `roles` says why each member is in: `root`, `added`, `downstream` or `upstream`. A member's reasons are the links into it from the other members that are not upstream, in member order: `{"kind", "entity_id" | "event_type", "written_by"}` (a `timer_event` has both); the root has none, an added one starts with `{"kind": "added"}`, and an upstream member's are its links out into members, each with `"read_by"`: the member it feeds.
     """
     readers: dict[str, list[str]] = {}
     listeners: dict[str, list[tuple[str, dict[str, Any]]]] = {}
@@ -196,23 +196,25 @@ def build_chain(
             order.append(target)
             queue.append(target)
     downstream = len(order)
-    # The root's ancestors over the reversed links, nearest first; a downstream member is not one (a loop through the root is downstream).
+    # The root's ancestors over the reversed links, nearest first. The walk goes through a downstream member it reaches (a loop member is an ancestor too, and so are its own ancestors) but records it as no upstream member and counts it; `exclude` blocks it fully.
+    downstream_members = set(order)
     incoming: dict[str, list[str]] = {}
     for source, found in out.items():
         for target in {target for target, _ in found}:
             incoming.setdefault(target, []).append(source)
     ancestors: list[str] = []
+    walked = {root, *exclude}
     queue = deque([root])
     while queue:
         for source in sorted(incoming.get(queue.popleft(), ())):
-            if source not in seen:
-                seen.add(source)
-                ancestors.append(source)
+            if source not in walked:
+                walked.add(source)
+                if source not in downstream_members:
+                    ancestors.append(source)
                 queue.append(source)
     if upstream:
         order += ancestors
     members, left_out = order[:cap], order[cap:]
-    kept = set(members)
     roles = {member: "downstream" for member in members[:downstream]} | {member: "upstream" for member in members[downstream:]}
     roles[root] = "root"
     roles |= {member: "added" for member in added if member in roles}
@@ -221,7 +223,7 @@ def build_chain(
         for target, reason in out[source]:
             if roles[source] == "upstream":
                 feeds = {**reason, "read_by": target}
-                if target in kept and feeds not in reasons[source]:
+                if target in reasons and feeds not in reasons[source]:
                     reasons[source].append(feeds)
             elif target in reasons and target != root and roles[target] != "upstream" and reason not in reasons[target]:
                 reasons[target].append(reason)
@@ -239,7 +241,7 @@ def build_chains(
 ) -> ChainResult:
     """The chain from `root` over several graphs of the same automations, as `build_chain` gives it for one.
 
-    Ruling R22: `async_get_chain` passes the graph of the edited configs and that of the live ones, so an edit that cuts a link (A no longer writes what B reads) keeps B in the chain: both replays run it, and its runs show as lost; the same holds for upstream members. Members are those of the first graph's chain, then those only a later graph's chain reaches, each graph's in its own order, with the upstream ones after the rest; past `cap` the rest is `left_out`. A member's reasons are the links into it (out of it, for an upstream member) from the other members in any graph, the first graph's first. A member's role is that of the first graph that has it, and `upstream_count` that of the first graph that has the root. A graph without the root is skipped.
+    Ruling R22: `async_get_chain` passes the graph of the edited configs and that of the live ones, so an edit that cuts a link (A no longer writes what B reads) keeps B in the chain: both replays run it, and its runs show as lost; the same holds for upstream members. Members are those of the first graph's chain, then those only a later graph's chain reaches, each graph's in its own order, with the upstream ones after the rest; past `cap` the rest is `left_out`. A member's reasons are the links into it (out of it, for an upstream member) from the other members in any graph, the first graph's first. A member's role is that of the first graph that has it (one upstream in one graph and downstream in another keeps the first graph's role and its place in the order, with reasons from both graphs), and `upstream_count` that of the first graph that has the root. A graph without the root is skipped.
     """
     order: list[str] = []
     found: list[dict[str, list[dict[str, Any]]]] = []
