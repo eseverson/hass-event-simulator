@@ -6,11 +6,13 @@ The scenario carries either `automation` (one config) or `automations` (a list o
 
 With `interacting: true` (only with `automations`) the automations are a chain that affects each other, and the scenario's optional `simulated` (`[{entity_id, domain, config}]`: the `input_*`, `counter` and `timer` helpers the chain writes, each with its YAML config; see `simulated.py`) run as Home Assistant's own integrations. A call to a simulated helper's domain, an `automation.turn_on` / `turn_off` / `toggle` / `trigger`, or a `homeassistant.turn_on` / `turn_off` / `toggle` naming a simulated entity or one of the automations (the chain's automation entities are simulated too) is then executed by its own handler after it is recorded (see `_Replay.executes`; a `reload` never is, nor a service the helper lacks, such as the `timer.turn_off` a `homeassistant.turn_off` naming a timer makes here, which live HA skips), so A's `timer.start` runs the timer whose `timer.finished` triggers B; every other call is still only recorded. Only a simulated helper's own integration writes its state, so a recorded change of it in `events` is an `invalid_scenario`. `interacting` without `automations`, or `simulated` without `interacting`, is an `invalid_scenario` too.
 
+The recorded changes of simulated helpers that are kept as inputs (a person's, or an automation's outside the chain) come in `simulated_inputs` instead: `[{at, entity_id, state, attributes, user_id?}]`, at most `MAX_SIMULATED_INPUTS`, each naming a simulated helper (else an `invalid_scenario`), sent unpacked because the packed `events` format keeps only state and attributes. Each is applied at its `at` as the service call a dashboard makes to produce it (`simulated.input_call`: `turn_on` / `turn_off`, `set_value`, `select_option`, `set_datetime`, `press`, or a timer's `start` for the time left to its recorded `finishes_at`, `pause` or `cancel`), in a context carrying its `user_id`, so a condition on `trigger.to_state.context.user_id` sees the person. Home Assistant's entity services refuse a user id they do not know, so each one named is written into the sandbox's temporary auth store before boot, as an administrator without credentials (see `_write_users`). The call is recorded like any other (`executed: true`, `run: null`, and `automation: null`). One that no call produces (an `unknown` state), or that the helper refuses (a value outside today's `min` / `max`, an option it no longer has), is skipped with a `simulated_input_skipped` warning, and one outside the window with `event_outside_window`; the replay goes on. `script.*` calls are only recorded, as without `interacting`, so the chain does not continue through a script: the first call that would run each script (`script.<name>`, `script.turn_on` / `toggle`) gets a `chain_through_script` warning naming the script and the automation calling it.
+
 Timeline of a replay (all virtual time, see `vclock.py`)
 --------------------------------------------------------
 1. `start - BOOT_LEAD`: a `HomeAssistant` boots on the virtual loop with a temporary config dir (deleted afterwards). The scenario's `registry` snapshot is written into that dir's `.storage` first, so the entity/device/area/floor/label registries load it through their own load path (config entries as disabled stubs, never set up); registered entities with no initial state get HA's own `unavailable` placeholder at start, as live HA gives entities whose integration did not load. It loads the base registries, sets up only the `homeassistant` and `labs` integrations (turning on the scenario's `core.preview_features`, so Labs-gated triggers and conditions validate as they do live), then runs `async_start`; the automation integration and whatever it pulls in (`trace`, `blueprint`, trigger/condition platforms) come later. No recorder, http, frontend or network-facing integrations, and `skip_pip` is on, so nothing is installed or fetched. `BOOT_LEAD` absorbs any timers boot waits on, so the window starts with everything settled.
 2. `start`: the scenario's optional `helpers` (`[{domain, entity_id, options, title?}]`, core Trend and Derivative helpers; see `helpers.py` and `_Replay._setup_helpers`) are set up first, as config entries of those integrations with the requested entity ids, so they take in the seeded states and compute from the replayed source states on virtual time; a helper's own recorded states are not played (its state at the start is restored as its last state). Then the simulated helpers of an interacting replay are set up, one YAML config per domain (see `_Replay._setup_simulated`), each from its recorded state at the start, restored as its last state, so it comes up as live HA restores it after a restart: a running timer resumes with the time it had left, and one whose `finishes_at` has passed finishes at `start`, firing `timer.finished` there before the automations attach, so they miss it as live ones do after a restart (they attach once Home Assistant has started); one that does not come up is a `helper_failed` error. Then initial states are seeded with their recorded `last_changed` / `last_updated` (`StateMachine.async_set(..., timestamp=...)`; an attribute-only update is reproduced by a second write at `last_updated`); states without them are stamped `start`, the same clamp the recorder applies. The automation's own entity is the exception: its recorded state is not seeded but stored as its last state before boot, so it loads enabled or disabled (and with its `last_triggered`) as live HA restores it. Then the scenario's optional `device_triggers` (`{domain: {device_id: data}}`, read on the live side) is seeded where those integrations' own `device_trigger` modules look for it (see `device_triggers.py`; ZHA's trigger cache), so their device triggers attach as live. Then the automation is checked for platforms the sandbox cannot run (custom integrations' triggers/conditions, integration-specific device automations other than the seeded device triggers -> `unsupported_automation`, naming each by config path), validated with HA's own automation schema (invalid -> structured `invalid_automation` error) and set up. It attaches after `async_start`, so a `homeassistant: start` trigger does not fire, and at `start` exactly, so a time trigger at the window start does.
-3. `[start, end)`: timeline events are written with `async_set` at their `at`; events at the same instant are written in list order. The optional `bus_events` (`[{at, event_type, data}]`, recorded events such as `zha_event` or `tag_scanned`) are fired on the bus at their `at` (`time_fired` set to it), after the state writes of the same instant, so event triggers replay and a condition reads the states of that instant. Home Assistant's own lifecycle and bookkeeping events (`state_changed`, `call_service`, `homeassistant_start`, ...) are refused: the sandbox's Home Assistant fires those itself. Calendar triggers ask a stub calendar per calendar entity for its events (see `_Replay._serve_calendars`): the scenario's optional `calendars` (`{entity_id: [{start, end, summary, description?, location?}]}`, the shape `calendar.get_events` answers with; see `calendars.py`), else the events the calendar's own recorded states name (a `calendar_from_states` warning, or `calendar_no_events` when there are none); the calendar's recorded states still replay as recorded. A recorded on/off of a replayed automation's own entity turns that automation on/off instead (`automation.turn_on` / `turn_off` semantics), so the entity's state, and every template reading it, is the sandbox's own. Every service call is intercepted at the `ServiceRegistry` (see `RecordingServiceRegistry`) and recorded; unless an interacting replay executes it (see above), it is answered with success (an empty response when one is asked for) and never executed, so recorded calls change no state.
+3. `[start, end)`: timeline events are written with `async_set` at their `at`; events at the same instant are written in list order. An interacting replay's kept inputs (`simulated_inputs`, see above) are applied at their `at`, after the state writes of the same instant, in list order. The optional `bus_events` (`[{at, event_type, data}]`, recorded events such as `zha_event` or `tag_scanned`) are fired on the bus at their `at` (`time_fired` set to it), after the state writes and kept inputs of the same instant, so event triggers replay and a condition reads the states of that instant. Home Assistant's own lifecycle and bookkeeping events (`state_changed`, `call_service`, `homeassistant_start`, ...) are refused: the sandbox's Home Assistant fires those itself. Calendar triggers ask a stub calendar per calendar entity for its events (see `_Replay._serve_calendars`): the scenario's optional `calendars` (`{entity_id: [{start, end, summary, description?, location?}]}`, the shape `calendar.get_events` answers with; see `calendars.py`), else the events the calendar's own recorded states name (a `calendar_from_states` warning, or `calendar_no_events` when there are none); the calendar's recorded states still replay as recorded. A recorded on/off of a replayed automation's own entity turns that automation on/off instead (`automation.turn_on` / `turn_off` semantics), so the entity's state, and every template reading it, is the sandbox's own. Every service call is intercepted at the `ServiceRegistry` (see `RecordingServiceRegistry`) and recorded; unless an interacting replay executes it (see above), it is answered with success (an empty response when one is asked for) and never executed, so recorded calls change no state.
 4. `end`: the automation's triggers are detached (`async_turn_off(stop_actions=False)`), so nothing new starts; the window is half-open and a run triggered at `end` itself is discarded. Runs already in flight (a `delay`, a `wait_for_trigger`, a queue) keep going for up to `overrun_seconds` of virtual time (default `DEFAULT_OVERRUN`, at most `MAX_OVERRUN`); a run still going at that bound is reported with outcome `unfinished` and a warning. Then HA is stopped.
 
 Runs that never let time move on
@@ -61,6 +63,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Home Assistant before voluptuous: from 2026.9 importing `homeassistant` aliases `voluptuous` to probatio, which then raises the validation errors. Imported the other way round, `vol` here is the real voluptuous, `vol.Invalid` misses them, and an invalid automation crashes the replay.
 from homeassistant import bootstrap, config_entries, loader
+from homeassistant.auth import auth_store, const as auth_const
 from homeassistant.components import labs
 from homeassistant.components.automation import DATA_COMPONENT as AUTOMATION_COMPONENT
 from homeassistant.components.automation import trace as automation_trace
@@ -162,6 +165,8 @@ DEFAULT_TIME_LIMIT = 240.0
 _HARD_STOP_GRACE = 2.0
 # Upper bound on registry entries a scenario may carry (the live side caps far lower).
 MAX_REGISTRY_ITEMS = 10_000
+# Most kept inputs (`simulated_inputs`) one scenario may carry: a person's changes to a few helpers, sent unpacked.
+MAX_SIMULATED_INPUTS = 10_000
 # Device automation platforms the sandbox can run: those of entity-domain integrations (binary_sensor, light, sensor, ...), which work from the entity and device registries alone. Integration-specific ones (zha, mqtt, hue, ...) need that integration running.
 _GENERIC_DEVICE_AUTOMATION_TYPE = "entity"
 # Services that act on an automation entity: executed in an interacting replay; otherwise only recorded, so an automation calling one on itself gets a warning.
@@ -226,6 +231,19 @@ class _BusEvent:
 
 
 @dataclass
+class _KeptInput:
+    """A kept recorded change of a simulated helper (`simulated_inputs`), applied as the service call a dashboard makes."""
+
+    at: datetime
+    entity_id: str
+    domain: str
+    state: str
+    attributes: dict[str, Any]
+    # The person who made it, when one did: the call's context carries it.
+    user_id: str | None
+
+
+@dataclass
 class _Automation:
     """One replayed automation: its config as given, the id and entity id it gets in the sandbox, and what became of it."""
 
@@ -277,6 +295,8 @@ class _Scenario:
     interacting: bool = False
     # The helpers an interacting replay runs as Home Assistant's own integrations (see `_simulated`).
     simulated: list[scenario_simulated.Simulated] = field(default_factory=list)
+    # Their kept recorded changes, time-ordered (see `_kept_inputs`).
+    simulated_inputs: list[_KeptInput] = field(default_factory=list)
 
 
 def error_result(code: str, message: str, warnings: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -307,6 +327,7 @@ def run_scenario(scenario: dict[str, Any]) -> dict[str, Any]:
     try:
         _write_registry_storage(config_dir, parsed.registry, parsed.start - BOOT_LEAD)
         _write_own_last_state(config_dir, parsed)
+        _write_users(config_dir, parsed)
         with patch_homeassistant_clock(clock):
             replay = _Replay(parsed, clock, config_dir)
             task = clock.loop.create_task(replay.run())
@@ -489,9 +510,10 @@ def _parse_scenario(raw: dict[str, Any]) -> _Scenario:
     if raw.get("simulated") is not None and not interacting:
         raise ScenarioError("invalid_scenario", "simulated needs interacting: true")
     simulated = _simulated(raw.get("simulated"), initial_states, events)
+    simulated_inputs = _kept_inputs(raw.get("simulated_inputs"), simulated, start, end, warnings)
 
     return _Scenario(
-        core, start, end, automations, initial_states, events, services, overrun, seed, preview_features, registry, warnings, multi, traces, time_limit, bus_events, calendars, time_zone, helpers, device_triggers, interacting, simulated
+        core, start, end, automations, initial_states, events, services, overrun, seed, preview_features, registry, warnings, multi, traces, time_limit, bus_events, calendars, time_zone, helpers, device_triggers, interacting, simulated, simulated_inputs
     )
 
 
@@ -541,6 +563,40 @@ def _simulated(value: Any, initial_states: dict[str, _InitialState], events: lis
         if (initial := initial_states.pop(entry.entity_id, None)) is not None:
             entry.recorded = {"state": initial.state, "attributes": initial.attributes, "last_changed": initial.last_changed, "last_updated": initial.last_updated}
     return entries
+
+
+def _kept_inputs(value: Any, simulated: list[scenario_simulated.Simulated], start: datetime, end: datetime, warnings: list[dict[str, Any]]) -> list[_KeptInput]:
+    """The scenario's `simulated_inputs`, time-ordered (same-instant ones in list order); each must name a simulated helper, and those outside the window are skipped with a warning.
+
+    Sent apart from `events` rather than packed with them: the packed format keeps only state and attributes, and the user who made the change matters (a condition on `trigger.to_state.context.user_id`).
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ScenarioError("invalid_scenario", "simulated_inputs must be a list")
+    if len(value) > MAX_SIMULATED_INPUTS:
+        raise ScenarioError("invalid_scenario", f"simulated_inputs carries {len(value)} changes; the limit is {MAX_SIMULATED_INPUTS}")
+    domains = {entry.entity_id: entry.domain for entry in simulated}
+    found: list[_KeptInput] = []
+    for index, item in enumerate(value):
+        what = f"simulated_inputs[{index}]"
+        if not isinstance(item, dict):
+            raise ScenarioError("invalid_scenario", f"{what} must be an object")
+        entity_id = _parse_entity_id(item.get("entity_id"), what)
+        if entity_id not in domains:
+            raise ScenarioError("invalid_scenario", f"{what} changes {entity_id}, which is not in simulated")
+        user_id = item.get("user_id")
+        if user_id is not None and not isinstance(user_id, str):
+            raise ScenarioError("invalid_scenario", f"{what}.user_id must be a string")
+        kept = _KeptInput(
+            _parse_time(item.get("at"), f"{what}.at"), entity_id, domains[entity_id], _parse_state(item.get("state"), what), _parse_attributes(item.get("attributes"), what), user_id
+        )
+        if not start <= kept.at < end:
+            warnings.append(_warning("event_outside_window", f"{what} ({entity_id} at {kept.at.isoformat()}) is outside the window and was not applied", kept.at))
+            continue
+        found.append(kept)
+    found.sort(key=lambda kept: kept.at)
+    return found
 
 
 def _time_zone(name: Any) -> Any:
@@ -774,6 +830,25 @@ def _write_registry_storage(config_dir: str, registry: dict[str, Any], stamp: da
             for stub in registry["config_entries"]
         ]
         write(config_entries.STORAGE_KEY, (config_entries.STORAGE_VERSION, config_entries.STORAGE_VERSION_MINOR), {"entries": entries})
+
+
+def _write_users(config_dir: str, scenario: _Scenario) -> None:
+    """Store each person a kept input names (`user_id`) as a user of the sandbox, so its call in their context goes through as it did live.
+
+    Why: Home Assistant's entity service calls refuse a `context.user_id` they do not know (`helpers/service.py::entity_service_call` raises `UnknownUser`), so without the user every kept input a person made would be refused, and without the user id in the context a condition on `trigger.to_state.context.user_id` would not see the person. These users exist only in the throwaway sandbox's temporary config dir (deleted with it) and have no credentials, so nobody can log in as them; each is an administrator because the change happened live, so they could make it. They are written as `_write_registry_storage` writes the registry snapshot: into `.storage`, in the shape `auth/auth_store.py::AuthStore.async_load` reads (the same on 2026.2.3 and 2026.12), so the auth store loads them through its own load path when the core config sets up `hass.auth` at boot. Home Assistant has no public way to create a user with a given id.
+    """
+    user_ids = sorted({kept.user_id for kept in scenario.simulated_inputs if kept.user_id})
+    if not user_ids:
+        return
+    storage = os.path.join(config_dir, ".storage")
+    os.makedirs(storage, exist_ok=True)
+    users = [
+        {"id": user_id, "name": None, "is_owner": False, "is_active": True, "system_generated": False, "local_only": False, "group_ids": [auth_const.GROUP_ID_ADMIN]}
+        for user_id in user_ids
+    ]
+    data = {"users": users, "groups": [{"id": auth_const.GROUP_ID_ADMIN}], "credentials": [], "refresh_tokens": []}
+    with open(os.path.join(storage, auth_store.STORAGE_KEY), "w", encoding="utf-8") as file:
+        json.dump({"version": auth_store.STORAGE_VERSION, "minor_version": 1, "key": auth_store.STORAGE_KEY, "data": data}, file)
 
 
 def _write_own_last_state(config_dir: str, scenario: _Scenario) -> None:
@@ -1022,6 +1097,8 @@ class _Replay:
         self.log_warnings: list[dict[str, Any]] = []
         self._unknown_services: set[str] = set()
         self._self_calls: set[tuple[int, str]] = set()
+        # Scripts already named in a `chain_through_script` warning.
+        self._scripts_warned: set[str] = set()
         # Trace key (`automation.<id>`) and own entity id -> the automation, once loaded.
         self._by_key: dict[str, _Automation] = {}
         self._by_entity_id: dict[str, _Automation] = {}
@@ -1426,19 +1503,43 @@ class _Replay:
         self.warnings.append({**_warning(code, f"automations[{automation.index}]: {message}", at), "automation": automation.index})
 
     def _schedule_events(self) -> None:
-        by_instant: dict[datetime, tuple[list[_Event], list[_BusEvent]]] = {}
+        by_instant: dict[datetime, tuple[list[_Event], list[_KeptInput], list[_BusEvent]]] = {}
         for event in self.scenario.events:
-            by_instant.setdefault(event.at, ([], []))[0].append(event)
+            by_instant.setdefault(event.at, ([], [], []))[0].append(event)
+        for kept in self.scenario.simulated_inputs:
+            by_instant.setdefault(kept.at, ([], [], []))[1].append(kept)
         for bus_event in self.scenario.bus_events:
-            by_instant.setdefault(bus_event.at, ([], []))[1].append(bus_event)
-        for at, (events, bus_events) in sorted(by_instant.items()):
+            by_instant.setdefault(bus_event.at, ([], [], []))[2].append(bus_event)
+        for at, (events, inputs, bus_events) in sorted(by_instant.items()):
             # One callback per instant: same-instant timers have no guaranteed order, list order does.
-            self._event_handles.append(self.clock.call_at_datetime(at, self._play, events, bus_events))
+            self._event_handles.append(self.clock.call_at_datetime(at, self._play, events, inputs, bus_events))
 
-    def _play(self, events: list[_Event], bus_events: list[_BusEvent]) -> None:
+    def _play(self, events: list[_Event], inputs: list[_KeptInput], bus_events: list[_BusEvent]) -> None:
         self._write_states(events)
+        if inputs:
+            # Started eagerly, and the simulated helpers' handlers never suspend, so the inputs are applied before the bus events of the same instant fire.
+            self.hass.async_create_task(self._apply_inputs(inputs))
         for bus_event in bus_events:
             self.hass.bus.async_fire(bus_event.event_type, dict(bus_event.data), time_fired=bus_event.at.timestamp())
+
+    async def _apply_inputs(self, inputs: list[_KeptInput]) -> None:
+        """Apply one instant's kept inputs in list order, each as the call a dashboard makes to produce it (`simulated.input_call`), in a context carrying the person who made it; the call is recorded and executed like any other to a simulated helper.
+
+        One that no call produces (an `unknown` state), or that the helper refuses (a value outside today's `min` / `max`, an option it no longer has), is skipped with a `simulated_input_skipped` warning and the replay goes on, as the dashboard reports the refusal and nothing changes.
+        """
+        for kept in inputs:
+            call = scenario_simulated.input_call(kept.domain, kept.state, kept.attributes, kept.at)
+            if call is None:
+                self.warnings.append(_warning("simulated_input_skipped", f"{kept.entity_id}: no {kept.domain} service sets it to {kept.state!r}, so this kept change was not applied", kept.at))
+                continue
+            service, data = call
+            try:
+                await self.hass.services.async_call(kept.domain, service, {"entity_id": kept.entity_id, **data}, blocking=True, context=Context(user_id=kept.user_id))
+            # The helpers' refusals: `vol.Invalid` from `input_number` out of range (probatio's from 2026.9, which `vol` is here) and from any service schema; `HomeAssistantError` from `input_select` for an option it lacks (a plain one on 2026.2.3, its subclass `ServiceValidationError` from 2026.11); `ValueError` from `counter` past its `minimum` / `maximum` / `step` (every version).
+            except (vol.Invalid, HomeAssistantError, ValueError) as err:
+                self.warnings.append(
+                    _warning("simulated_input_skipped", f"{kept.entity_id}: {kept.domain}.{service} refused the kept change to {kept.state!r} ({err}), so it was not applied", kept.at)
+                )
 
     def _write_states(self, events: list[_Event]) -> None:
         for event in events:
@@ -1544,9 +1645,27 @@ class _Replay:
                     f"the recorded state of {own}, when that is on the timeline"
                 )
             self._warn(automation, "self_service_call", message, self.now())
+        if self.scenario.interacting and domain == "script" and automation is not None:
+            self._warn_chain_through_script(automation, service, data, target)
         if known is not None and service not in known.get(domain, ()) and name not in self._unknown_services:
             self._unknown_services.add(name)
             self.warnings.append(_warning("unknown_service", f"{name} does not exist on the live instance", self.now()))
+
+    def _warn_chain_through_script(self, automation: _Automation, service: str, data: dict[str, Any], target: dict[str, Any] | None) -> None:
+        """Say once per script that an interacting replay does not follow the chain through it: a `script.*` call that would run one (`script.<name>`, or `script.turn_on` / `toggle` naming it) is only recorded, so whatever the script changes is not simulated."""
+        if service in ("turn_on", "toggle"):
+            scripts = [entity_id for entity_id in _entity_ids(data, target) if entity_id.startswith("script.")]
+        elif service in ("turn_off", "reload"):
+            # Neither runs a script.
+            return
+        else:
+            scripts = [f"script.{service}"]
+        for script in scripts:
+            if script in self._scripts_warned:
+                continue
+            self._scripts_warned.add(script)
+            message = f"{automation.entity_id} calls {script}: the replay records it and does not run it, so whatever it changes is not simulated"
+            self._warn(automation, "chain_through_script", message, self.now())
 
     @staticmethod
     def _targets_self(own: str, data: dict[str, Any], target: dict[str, Any] | None) -> bool:

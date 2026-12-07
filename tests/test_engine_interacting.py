@@ -27,6 +27,9 @@ BUTTON = "binary_sensor.button"
 PRESENCE = "input_boolean.evening_presence"
 TIMER = "timer.hall_occupancy"
 LIGHT = "light.downstairs"
+LEVEL = "input_number.level"
+MODE = "input_select.house_mode"
+VISITS = "counter.visits"
 TIMER_CONFIG = {"name": "Hall occupancy", "duration": "00:10:00", "restore": True}
 SIMULATED = [
     {"entity_id": PRESENCE, "domain": "input_boolean", "config": {"name": "Evening presence"}},
@@ -80,14 +83,38 @@ def interacting(automations: list[Any], simulated: list[dict[str, Any]], **extra
     return built
 
 
-def abc_scenario(timer_duration: str | None = None, presence: str = "off", timer: dict[str, Any] | None = None, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+def abc_scenario(timer_duration: str | None = None, presence: str = "off", timer: dict[str, Any] | None = None, events: list[dict[str, Any]] | None = None, **extra: Any) -> dict[str, Any]:
     """The A/B/C chain; by default the PIR goes on at 01:00 with the boolean off and the timer idle."""
     return interacting(
         [automation_a(timer_duration), AUTOMATION_B, AUTOMATION_C],
         SIMULATED,
         initial_states={PIR: {"state": "off"}, PRESENCE: {"state": presence, "attributes": {"friendly_name": "Evening presence"}}, TIMER: timer or timer_state("idle")},
         events=[change(60, PIR, "on")] if events is None else events,
+        **extra,
     )
+
+
+def kept(minutes: float, entity_id: str, state: str, attributes: dict[str, Any] | None = None, user_id: str | None = None) -> dict[str, Any]:
+    """A kept recorded change of a simulated helper, as the panel sends it in `simulated_inputs`."""
+    item = {"at": at(minutes).isoformat(), "entity_id": entity_id, "state": state, "attributes": attributes or {}}
+    if user_id is not None:
+        item["user_id"] = user_id
+    return item
+
+
+def on_change(automation_id: str, entity_id: str) -> dict[str, Any]:
+    """Turns on a light named after the automation on every state change of `entity_id`."""
+    return {
+        "id": automation_id,
+        "alias": f"{automation_id} follows",
+        "triggers": [{"trigger": "state", "entity_id": entity_id, "to": None}],
+        "actions": [{"action": "light.turn_on", "target": {"entity_id": f"light.{automation_id}"}}],
+    }
+
+
+def one_helper(entity_id: str, domain: str, config: dict[str, Any], initial: dict[str, Any], inputs: list[dict[str, Any]]) -> dict[str, Any]:
+    """An automation following one simulated helper, which only kept inputs change."""
+    return interacting([on_change("follow", entity_id)], [{"entity_id": entity_id, "domain": domain, "config": config}], initial_states={entity_id: initial}, simulated_inputs=inputs)
 
 
 def run_starts(result: dict[str, Any]) -> list[datetime | None]:
@@ -104,6 +131,25 @@ def states(result: dict[str, Any], entity_id: str) -> list[str]:
 
 def codes(result: dict[str, Any]) -> list[str]:
     return [warning["code"] for warning in result["warnings"]]
+
+
+def trigger_to_state(run: dict[str, Any]) -> dict[str, Any]:
+    """The `trigger.to_state` a run started with, from its full trace."""
+    (step,) = [elements[0] for path, elements in run["trace"]["trace"].items() if path.startswith("trigger")]
+    return step["changed_variables"]["trigger"]["to_state"]
+
+
+def kept_calls(result: dict[str, Any]) -> list[tuple[datetime | None, str, dict[str, Any], bool, Any, Any, Any]]:
+    """The calls no automation made: (at, service, data, executed, run, automation, user)."""
+    return [
+        (ts(call["at"]), f"{call['domain']}.{call['service']}", call["data"], call["executed"], call["run"], call["automation"], call["context"]["user_id"])
+        for call in result["service_calls"]
+        if call["automation"] is None
+    ]
+
+
+def skipped(result: dict[str, Any]) -> list[tuple[datetime | None, str]]:
+    return [(ts(warning["at"]), warning["message"]) for warning in result["warnings"] if warning["code"] == "simulated_input_skipped"]
 
 
 # B is off at the window start and only fires once A turns it on.
@@ -288,7 +334,61 @@ CASES: dict[str, dict[str, Any]] = {
         initial_states={PIR: {"state": "off"}, PRESENCE: {"state": "off"}, TIMER: timer_state("idle")},
         events=[change(60, PIR, "on")],
     ),
+    # A person turns the boolean off from a dashboard at 02:00.
+    "kept_boolean": abc_scenario(presence="on", events=[], simulated_inputs=[kept(120, PRESENCE, "off", {"friendly_name": "Evening presence"}, user_id="abc")]),
+    # A person starts the timer at 03:00 for 5 minutes, not its configured 10.
+    "kept_timer": abc_scenario(
+        presence="on", events=[], simulated_inputs=[kept(180, TIMER, "active", {"duration": "0:05:00", "remaining": "0:05:00", "finishes_at": at(185).isoformat()})]
+    ),
+    # 40 was in range when it was set; today's max is 30.
+    "kept_out_of_range": one_helper(
+        LEVEL, "input_number", {"name": "Level", "min": 0, "max": 30, "step": 1}, {"state": "10.0", "attributes": {"min": 0, "max": 30}}, [kept(60, LEVEL, "40.0"), kept(120, LEVEL, "20.0")]
+    ),
+    # `party` was an option when it was chosen; it is gone today.
+    "kept_removed_option": one_helper(
+        MODE, "input_select", {"name": "House mode", "options": ["home", "away"]}, {"state": "home", "attributes": {"options": ["home", "away"]}}, [kept(60, MODE, "party"), kept(120, MODE, "away")]
+    ),
+    # 7 was within the maximum when it was set; today's is 5.
+    "kept_past_maximum": one_helper(
+        VISITS, "counter", {"name": "Visits", "initial": 0, "step": 1, "minimum": 0, "maximum": 5, "restore": True}, {"state": "3"}, [kept(60, VISITS, "7"), kept(120, VISITS, "4")]
+    ),
+    # No call sets a boolean `unavailable`; the window ends at 06:00, so the last one is outside it.
+    "kept_skipped": abc_scenario(events=[], simulated_inputs=[kept(60, PRESENCE, "unavailable"), kept(120, PRESENCE, "on"), kept(360, PRESENCE, "off")]),
+    # At 02:00 the PIR's recorded change, a person turning the boolean on, and a bus event, each starting a run of its own automation.
+    "kept_same_instant": interacting(
+        [
+            on_change("pir", PIR),
+            on_change("presence", PRESENCE),
+            {"id": "button", "alias": "Button", "triggers": [{"trigger": "event", "event_type": "hall_button"}], "actions": [{"action": "light.turn_on", "target": {"entity_id": "light.button"}}]},
+        ],
+        SIMULATED[:1],
+        initial_states={PIR: {"state": "off"}, PRESENCE: {"state": "off"}},
+        events=[change(120, PIR, "on")],
+        simulated_inputs=[kept(120, PRESENCE, "on")],
+        bus_events=[{"at": at(120).isoformat(), "event_type": "hall_button", "data": {}}],
+    ),
+    "kept_not_simulated": interacting([automation_a()], SIMULATED[:1], initial_states={PIR: {"state": "off"}}, simulated_inputs=[kept(60, TIMER, "idle")]),
+    "script_chain": interacting(
+        [
+            {
+                "id": "a",
+                "alias": "A scripts",
+                "triggers": [{"trigger": "state", "entity_id": PIR, "to": "on"}],
+                "actions": [
+                    {"action": "script.turn_on", "target": {"entity_id": ["script.x", "script.y"]}},
+                    {"action": "script.x"},
+                    {"action": "script.turn_off", "target": {"entity_id": "script.z"}},
+                ],
+            },
+            {"id": "b", "alias": "B scripts", "triggers": [{"trigger": "state", "entity_id": DOOR, "to": "on"}], "actions": [{"action": "script.y"}]},
+        ],
+        [],
+        initial_states={PIR: {"state": "off"}, DOOR: {"state": "off"}},
+        events=[change(60, PIR, "on"), change(61, PIR, "off"), change(120, PIR, "on"), change(180, DOOR, "on")],
+    ),
 }
+# The same automations replayed independently: their script calls are only recorded, as always, and nothing is said about them.
+CASES["script_not_interacting"] = {key: value for key, value in CASES["script_chain"].items() if key not in ("interacting", "simulated")}
 
 
 @pytest.fixture(scope="module")
@@ -478,3 +578,106 @@ def test_without_interacting_calls_are_recorded_only(results):
     assert runs(result) == [(at(60), 0)]
     assert [call["executed"] for call in result["service_calls"]] == [False, False]
     assert result["helper_states"] == {}
+
+
+def test_kept_manual_change_on_a_simulated_boolean_is_applied(results):
+    result = results["kept_boolean"]
+    assert result["error"] is None, result["error"]
+    # Applied as the dashboard's call, recorded like any call to the helper, in the person's context.
+    assert kept_calls(result) == [(at(120), "input_boolean.turn_off", {"entity_id": PRESENCE}, True, None, None, "abc")]
+    assert states(result, PRESENCE) == ["on", "off"]
+    assert runs(result) == [(at(120), 2)]
+    # C's condition on `trigger.to_state.context.user_id` sees the person.
+    assert trigger_to_state(result["runs"][0])["context"]["user_id"] == "abc"
+    assert codes(result) == []
+
+
+def test_kept_manual_timer_start_uses_recorded_finishes_at(results):
+    result = results["kept_timer"]
+    assert result["error"] is None, result["error"]
+    assert kept_calls(result) == [(at(180), "timer.start", {"entity_id": TIMER, "duration": "00:05:00"}, True, None, None, None)]
+    # B runs when the timer finishes 5 minutes later, though its config says 10, and C follows.
+    assert runs(result) == [(at(185), 1), (at(185), 2)]
+    assert states(result, TIMER) == ["idle", "active", "idle"]
+    assert codes(result) == []
+
+
+def test_out_of_range_input_number_value_is_skipped_with_a_warning(results):
+    result = results["kept_out_of_range"]
+    assert result["error"] is None, result["error"]
+    ((when, message),) = skipped(result)
+    assert when == at(60)
+    assert LEVEL in message and "40" in message
+    # The replay goes on: the later input applies and the automation follows it.
+    assert states(result, LEVEL) == ["10.0", "20.0"]
+    assert runs(result) == [(at(120), 0)]
+    assert [(when, service, executed) for when, service, _, executed, *_ in kept_calls(result)] == [(at(60), "input_number.set_value", True), (at(120), "input_number.set_value", True)]
+
+
+def test_removed_input_select_option_is_skipped_with_a_warning(results):
+    result = results["kept_removed_option"]
+    assert result["error"] is None, result["error"]
+    ((when, message),) = skipped(result)
+    assert when == at(60)
+    assert MODE in message and "party" in message
+    assert states(result, MODE) == ["home", "away"]
+    assert runs(result) == [(at(120), 0)]
+
+
+def test_counter_value_past_its_maximum_is_skipped_with_a_warning(results):
+    result = results["kept_past_maximum"]
+    assert result["error"] is None, result["error"]
+    ((when, message),) = skipped(result)
+    assert when == at(60)
+    assert VISITS in message and "7" in message
+    assert states(result, VISITS) == ["3", "4"]
+    assert runs(result) == [(at(120), 0)]
+
+
+def test_kept_input_that_no_call_produces_is_skipped_with_a_warning(results):
+    result = results["kept_skipped"]
+    assert result["error"] is None, result["error"]
+    ((when, message),) = skipped(result)
+    assert when == at(60)
+    assert PRESENCE in message and "unavailable" in message
+    assert states(result, PRESENCE) == ["off", "on"]
+    assert [call[1] for call in kept_calls(result)] == ["input_boolean.turn_on"]
+
+
+def test_kept_input_outside_the_window_is_not_applied(results):
+    result = results["kept_skipped"]
+    (warning,) = [warning for warning in result["warnings"] if warning["code"] == "event_outside_window"]
+    assert "simulated_inputs[2]" in warning["message"] and PRESENCE in warning["message"]
+
+
+def test_kept_input_comes_after_the_state_writes_and_before_the_bus_events_of_its_instant(results):
+    result = results["kept_same_instant"]
+    assert result["error"] is None, result["error"]
+    # Runs in the order they started: the state write's, the kept input's, the bus event's.
+    assert runs(result) == [(at(120), 0), (at(120), 1), (at(120), 2)]
+
+
+def test_kept_input_on_an_entity_not_simulated_is_invalid_scenario(results):
+    error = results["kept_not_simulated"]["error"]
+    assert error["code"] == "invalid_scenario"
+    assert "simulated_inputs[0]" in error["message"] and TIMER in error["message"]
+
+
+def test_script_call_in_a_chain_warns_once_per_script(results):
+    result = results["script_chain"]
+    assert result["error"] is None, result["error"]
+    assert runs(result) == [(at(60), 0), (at(120), 0), (at(180), 1)]
+    warnings = [(ts(warning["at"]), warning["automation"], warning["message"]) for warning in result["warnings"] if warning["code"] == "chain_through_script"]
+    # Once per script, for the first call naming it, whichever automation makes the next; stopping a script runs nothing, so `script.z` is not named.
+    assert warnings == [
+        (at(60), 0, "automations[0]: automation.a_scripts calls script.x: the replay records it and does not run it, so whatever it changes is not simulated"),
+        (at(60), 0, "automations[0]: automation.a_scripts calls script.y: the replay records it and does not run it, so whatever it changes is not simulated"),
+    ]
+    assert not any(call["executed"] for call in result["service_calls"])
+
+
+def test_script_calls_without_interacting_are_not_warned_about(results):
+    result = results["script_not_interacting"]
+    assert result["error"] is None, result["error"]
+    assert runs(result) == [(at(60), 0), (at(120), 0), (at(180), 1)]
+    assert "chain_through_script" not in codes(result)
