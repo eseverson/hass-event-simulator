@@ -1129,6 +1129,15 @@ export function changeSummary(pairs) {
   return parts.filter(Boolean).join(", ") || "no change";
 }
 
+/* A pair's `change` in words, for its chip and tooltip. */
+export const CHANGE_TEXT = {
+  same: "Same before and after the edit",
+  added: "Only after the edit",
+  lost: "Only before the edit",
+  outcome: "Another outcome after the edit",
+  calls: "Other service calls after the edit",
+};
+
 /* The pair a run of `side` ("before" or "after") is in, or null. */
 export function pairOf(pairs, side, run) {
   return (pairs || []).find((p) => p[side] && p[side].index === run?.index) ?? null;
@@ -6693,7 +6702,7 @@ class EventSimulatorPanel extends Base {
       parts.push(this._hintsRow(scale));
       if (this._suggestion(this._suggestSel)) parts.push(this._firesRow(scale));
     }
-    if (this._mode === "replay" && (this._result || this._running)) parts.push(this._resultsRow(scale));
+    if (this._mode === "replay" && (this._result || this._running)) parts.push(this._resultsRows(scale));
     if (this._mode === "replay" && this._result) {
       for (const [id, states] of Object.entries(this._result.helperStates || {})) {
         // A simulated helper with a track is drawn on it (#53).
@@ -7107,6 +7116,12 @@ class EventSimulatorPanel extends Base {
     return trackBadge(track.entity_id, this._replayChain()) === "simulated" ? states : null;
   }
 
+  /* The same helper's states in the replay with the edits, when that is compared (#53), or null. */
+  _afterStates(track) {
+    if (!this._simulatedStates(track)) return null;
+    return this._comparison().after?.helperStates?.[track.entity_id] || null;
+  }
+
   /* The chain's badge on a track (#53): what the replay does with it. */
   _badgeHtml(badge) {
     if (badge === "simulated") return `<span class="chip sim" title="A helper the chain writes: it runs in the sandbox, which draws its states here over the recorded ones (faint, below). Recorded changes the chain makes itself are left out (dashed); the others are kept and made as dashboard calls.">simulated</span>`;
@@ -7139,15 +7154,19 @@ class EventSimulatorPanel extends Base {
     const editedCount = track.edited ? track.events.filter((e) => e.edited).length + (track.initial?.edited ? 1 : 0) : 0;
     // A simulated helper draws the sandbox's states, its recorded history faint under them, and
     // marks the recorded changes the replay leaves out (#53).
-    const sim = this._simulatedStates(track);
+    // With the edits replayed, their states are drawn and the baseline's go faint under them.
+    const base = this._simulatedStates(track);
+    const edited = this._afterStates(track);
+    const sim = edited || base;
     const interacting = this._interactingChain();
     const dropped = interacting && view.segments ? droppedChanges(view, interacting, this._window.start) : null;
     if (dropped?.size) meta += ` · ${dropped.size} made by the chain itself`;
     if (sim) meta += ` · ${Math.max(0, helperLane(sim, this._window.start, this._window.end).length - 1)} in the sandbox`;
-    const height = view.numeric ? NUMERIC_H : sim ? DISCRETE_H + GHOST_H : DISCRETE_H;
+    if (edited) meta += helperDivergence({ initial: null, events: base }, edited, this._window.start, this._window.end).length ? " · changed by the edit" : " · same with the edit";
+    const height = view.numeric ? NUMERIC_H : sim ? DISCRETE_H + GHOST_H * (edited ? 2 : 1) : DISCRETE_H;
     let body = "";
     if (view.segments) {
-      const drawn = sim ? this._simulatedSvg(view, scale, sim) : view.numeric ? this._numericSvg(view, scale) : this._discreteSvg(view, scale);
+      const drawn = sim ? this._simulatedSvg(view, scale, sim, edited ? base : null) : view.numeric ? this._numericSvg(view, scale) : this._discreteSvg(view, scale);
       body = `${drawn}${this._marksSvg(view, scale, height, dropped)}`;
     }
     return `
@@ -7268,31 +7287,43 @@ class EventSimulatorPanel extends Base {
   }
 
   /* A simulated helper (#53): the sandbox's states drawn as the track, and the recorded history
-   * as a faint ghost, a strip under them (a dashed line on a numeric one). */
-  _simulatedSvg(track, scale, states) {
+   * as a faint ghost, a strip under them (a dashed line on a numeric one). With the edits
+   * replayed, `states` are theirs and `base` the baseline's, a faint strip (line) of its own. */
+  _simulatedSvg(track, scale, states, base = null) {
     const { start, end } = this._window;
-    const segments = helperLane(states, start, end).map((b) => ({ from: b.t0, to: b.t1, state: b.state, attributes: {} }));
+    const lane = (list) => helperLane(list, start, end).map((b) => ({ from: b.t0, to: b.t1, state: b.state, attributes: {} }));
+    const segments = lane(states);
+    const before = base ? lane(base) : [];
     if (track.numeric) {
-      const values = [...segments.map((x) => toNumber(x.state)), track.range?.min, track.range?.max].filter((v) => Number.isFinite(v));
+      const values = [...segments, ...before].map((x) => toNumber(x.state)).concat([track.range?.min, track.range?.max]).filter((v) => Number.isFinite(v));
       const range = values.length ? { min: Math.min(...values), max: Math.max(...values) } : { min: 0, max: 0 };
-      return `${this._numericSvg(track, scale, { range, line: "line ghost", labels: false })}${this._numericSvg({ ...track, segments }, scale, { range })}`;
+      const baseLine = base ? this._numericSvg({ ...track, segments: before }, scale, { range, line: "line ghost before", labels: false }) : "";
+      return `${this._numericSvg(track, scale, { range, line: "line ghost", labels: false })}${baseLine}${this._numericSvg({ ...track, segments }, scale, { range })}`;
     }
     const shown = this._discreteSvg({ ...track, merged: mergeSegments(segments) }, scale);
-    const ghost = this._discreteSvg(track, scale, { y: DISCRETE_H, h: GHOST_H - 2, labels: false });
-    return `${shown}<g class="ghost">${ghost}</g>`;
+    const baseStrip = base ? `<g class="ghost before">${this._discreteSvg({ ...track, merged: mergeSegments(before) }, scale, { y: DISCRETE_H, h: GHOST_H - 2, labels: false })}</g>` : "";
+    const ghost = this._discreteSvg(track, scale, { y: DISCRETE_H + (base ? GHOST_H : 0), h: GHOST_H - 2, labels: false });
+    return `${shown}${baseStrip}<g class="ghost">${ghost}</g>`;
   }
 
+  /* The Runs rows (#53): one per chain member, labeled with its alias, each split into a before
+   * and an after lane once the edits have replayed. One automation without an edit keeps the one
+   * Runs row it always had. */
+  _resultsRows(scale) {
+    const cmp = this._result ? this._comparison() : null;
+    if (!cmp || (cmp.rows.length <= 1 && !cmp.after)) return this._resultsRow(scale);
+    const named = cmp.rows.length > 1;
+    return cmp.rows.map((row, i) => this._memberRow(scale, row, named, i === 0)).join("");
+  }
+
+  /* The Runs row of a replay of one automation, as before chains. */
   _resultsRow(scale) {
     if (!this._result) {
       return `<div class="row"><div class="track-head"><span class="name">Runs</span><span class="meta">running…</span></div>
         <svg class="results" width="${scale.width}" height="${RESULTS_H}"></svg></div>`;
     }
     const { runs, calls } = this._result;
-    const summary = runs.length
-      ? outcomeSummary(runs)
-          .map((g) => `<span class="legend-item"><svg class="legend-mark" width="14" height="14" aria-hidden="true">${outcomeMarker(g.outcome, 7, 7)}</svg>${g.count} ${esc(g.text)}</span>`)
-          .join(" · ")
-      : "no runs";
+    const summary = this._legendHtml(runs);
     const stale = this._running
       ? ` <span class="updating-note"><span class="spinner small"></span>updating…</span>`
       : this._resultStale
@@ -7322,6 +7353,88 @@ class EventSimulatorPanel extends Base {
       </div>`;
   }
 
+  /* The outcome legend of some runs: a marker and count per outcome. */
+  _legendHtml(runs) {
+    if (!runs.length) return "no runs";
+    return outcomeSummary(runs)
+      .map((g) => `<span class="legend-item"><svg class="legend-mark" width="14" height="14" aria-hidden="true">${outcomeMarker(g.outcome, 7, 7)}</svg>${g.count} ${esc(g.text)}</span>`)
+      .join(" · ");
+  }
+
+  /* One member's Runs row (#53), named by its alias when the chain has several. With the edits
+   * replayed it has two lanes, before and after; a run whose pair differs gets a dashed ring, and
+   * where only the other lane has a run, an empty dashed mark stands in for it. `first` carries
+   * the results' status. */
+  _memberRow(scale, row, named, first) {
+    const split = !!row.after;
+    const height = split ? 2 * RESULTS_H : RESULTS_H;
+    const inView = (t) => t >= scale.t0 && t <= scale.t1;
+    const lane = (side, part, y) => {
+      let out = "";
+      for (const run of part.runs) {
+        if (run.finished < scale.t0 || run.started > scale.t1) continue;
+        const x = scale.toX(run.started);
+        const x2 = scale.toX(run.finished);
+        const color = OUTCOME_STYLE[run.outcome].color;
+        if (x2 - x > 2) out += `<rect x="${x}" y="${y + 9}" width="${x2 - x}" height="6" rx="3" fill="${color}" opacity=".35"/>`;
+        if (this._selectedSide === side && run.index === this._selectedRun) out += `<circle cx="${x}" cy="${y + 12}" r="9" class="selected"/>`;
+        out += outcomeMarker(run.outcome, x, y + 12, color);
+      }
+      for (const call of part.calls) {
+        if (!inView(call.t)) continue;
+        const x = scale.toX(call.t);
+        out += `<line x1="${x}" x2="${x}" y1="${y + 25}" y2="${y + RESULTS_H - 2}" class="call-tick"/>`;
+      }
+      return out;
+    };
+    let marks = this._gridLines(scale, height) + lane("before", row.before, 0);
+    let meta = `${this._legendHtml(row.before.runs)} · ${row.before.calls.length} service call${row.before.calls.length === 1 ? "" : "s"}`;
+    if (split) {
+      marks += `<line x1="0" x2="${scale.width}" y1="${RESULTS_H}" y2="${RESULTS_H}" class="lane-split"/>${lane("after", row.after, RESULTS_H)}`;
+      for (const p of row.pairs) {
+        if (p.change === "same") continue;
+        for (const [side, y] of [["before", 12], ["after", RESULTS_H + 12]]) {
+          const run = p[side] ?? p[side === "before" ? "after" : "before"];
+          if (!inView(run.started)) continue;
+          const x = scale.toX(run.started);
+          marks += p[side] ? `<circle cx="${x}" cy="${y}" r="8" class="diff-ring"/>` : `<circle cx="${x}" cy="${y}" r="5" class="diff-gap"/>`;
+        }
+      }
+      marks += `<text x="4" y="10" class="range-label">before</text><text x="4" y="${RESULTS_H + 10}" class="range-label">after</text>`;
+      const changed = changeSummary(row.pairs);
+      meta = `before: ${this._legendHtml(row.before.runs)} · after: ${this._legendHtml(row.after.runs)} · <span class="${changed === "no change" ? "" : "changes"}">${esc(changed)}</span>`;
+    }
+    let status = "";
+    if (first && this._running) status = ` <span class="updating-note"><span class="spinner small"></span>updating…</span>`;
+    else if (first && (this._resultStale || (split && this._after.stale))) status = ` <span class="stale">inputs changed since this run</span>`;
+    const name = named ? row.alias : "Runs";
+    return `
+      <div class="row results-row${this._running ? " updating" : ""}">
+        <div class="track-head"><span class="name">${esc(name)}</span>${named && row.alias !== row.entity_id ? `<span class="eid mono">${esc(row.entity_id)}</span>` : ""}<span class="meta">${meta}${status}</span></div>
+        <svg class="results" data-row="results" data-member="${row.index}" width="${scale.width}" height="${height}">${marks}</svg>
+      </div>`;
+  }
+
+  /* The shown results as Runs rows (resultRows), cached on them: {rows, pairs, after}. The
+   * replay with the edits is compared only when it replayed the baseline's members, since a
+   * run's `automation` is its member's place in the chain (ruling R2). */
+  _comparison() {
+    const key = [this._result, this._resultChain, this._after.result, this._after.chain];
+    if (this._cmpCache?.key.every((x, i) => x === key[i])) return this._cmpCache.value;
+    const ids = (chain) => (chain?.automations || []).map((a) => a.entity_id).join(",");
+    const after = this._after.result && ids(this._after.chain) === ids(this._resultChain) ? this._after.result : null;
+    const rows = resultRows(this._resultChain?.automations || [], this._result, after);
+    const value = { rows, after, pairs: after ? rows.flatMap((r) => r.pairs) : [] };
+    this._cmpCache = { key, value };
+    return value;
+  }
+
+  /* The selected run's side and result: the after replay's when one of its runs is selected. */
+  _selectedResult() {
+    const after = this._result ? this._comparison().after : null;
+    return after && this._selectedSide === "after" ? { side: "after", result: after } : { side: "before", result: this._result };
+  }
+
   _detailCard() {
     if (this._mode === "suggest") return this._hasTimeline() ? `<div class="detail">${this._suggestCardHtml()}</div>` : "";
     const result = this._result;
@@ -7329,14 +7442,59 @@ class EventSimulatorPanel extends Base {
     return `<div class="detail${this._running ? " updating" : ""}">${this._detailHtml(result)}</div>`;
   }
 
+  /* The selected run's details; with the edits replayed, side by side with its pair's (#53). */
   _detailHtml(result) {
-    const warnings = this._warningsHtml(result.warnings);
-    const run = result.runs.find((r) => r.index === this._selectedRun);
+    const after = this._comparison().after;
+    // The replay with the edits warns of the same timeline: only what it says besides is added.
+    const said = new Set(result.warnings.map((w) => `${w.code}|${w.message}|${w.at}`));
+    const own = after ? after.warnings.filter((w) => !said.has(`${w.code}|${w.message}|${w.at}`)) : [];
+    const warnings = this._warningsHtml(result.warnings) + this._warningsHtml(own, "the replay with the edits", "warn-after");
+    const { side, result: shown } = this._selectedResult();
+    const run = shown.runs.find((r) => r.index === this._selectedRun);
     if (!run) {
-      const text = result.runs.length ? "Click a run marker on the Runs row to see what happened." : "The automation did not run in this window.";
+      const text = shown.runs.length || result.runs.length ? "Click a run marker on the Runs row to see what happened." : "The automation did not run in this window.";
       return `<ha-card><div class="card-content">${warnings}<div class="empty">${text}</div></div></ha-card>`;
     }
-    const pos = result.runs.indexOf(run);
+    const pos = shown.runs.indexOf(run);
+    const chip = (r) => `<span class="chip" style="background:${OUTCOME_STYLE[r.outcome].color};color:var(--text-primary-color, #fff)">${esc(outcomeText(r))}</span>`;
+    const head = `
+            <button class="icon" data-action="prev-run" ${pos <= 0 ? "disabled" : ""} aria-label="Previous run">‹</button>
+            <strong>Run ${pos + 1} of ${shown.runs.length}${after ? ` ${side} the edit` : ""}</strong>
+            <button class="icon" data-action="next-run" ${pos >= shown.runs.length - 1 ? "disabled" : ""} aria-label="Next run">›</button>
+            ${chip(run)}`;
+    if (!after) {
+      return `
+      <ha-card>
+        <div class="card-content detail">
+          ${warnings}
+          <div class="detail-head">${head}
+          </div>
+          ${this._runFactsHtml(run, result)}
+        </div>
+      </ha-card>`;
+    }
+    const pair = pairOf(this._comparison().pairs, side, run) ?? { before: side === "before" ? run : null, after: side === "after" ? run : null, change: side === "after" ? "added" : "lost" };
+    const column = (which) => {
+      const r = pair[which];
+      const body = r
+        ? `<div class="side-chip">${chip(r)}</div>${this._runFactsHtml(r, which === "after" ? after : result)}`
+        : `<div class="muted small">No run here ${which} the edit.</div>`;
+      return `<section class="side${which === side ? " current" : ""}"><h3 class="side-title">${which === "after" ? "After the edit" : "Before the edit"}</h3>${body}</section>`;
+    };
+    return `
+      <ha-card>
+        <div class="card-content detail">
+          ${warnings}
+          <div class="detail-head">${head}
+            <span class="chip ${pair.change === "same" ? "none" : "diff"}">${esc(CHANGE_TEXT[pair.change])}</span>
+          </div>
+          <div class="compare">${column("before")}${column("after")}</div>
+        </div>
+      </ha-card>`;
+  }
+
+  /* What a run of `result` did: its member, times, trigger, conditions, calls and raw trace. */
+  _runFactsHtml(run, result) {
     const member = this._runMember(run);
     const conditions = conditionResults(run.trace);
     const calls = callsForRun(result.calls, run);
@@ -7363,15 +7521,6 @@ class EventSimulatorPanel extends Base {
       : `<div class="muted small">No service calls recorded for this run.</div>`;
     const raw = run.trace ?? run.raw;
     return `
-      <ha-card>
-        <div class="card-content detail">
-          ${warnings}
-          <div class="detail-head">
-            <button class="icon" data-action="prev-run" ${pos <= 0 ? "disabled" : ""} aria-label="Previous run">‹</button>
-            <strong>Run ${pos + 1} of ${result.runs.length}</strong>
-            <button class="icon" data-action="next-run" ${pos >= result.runs.length - 1 ? "disabled" : ""} aria-label="Next run">›</button>
-            <span class="chip" style="background:${OUTCOME_STYLE[run.outcome].color};color:var(--text-primary-color, #fff)">${esc(outcomeText(run))}</span>
-          </div>
           <dl>
             ${member ? `<dt>Automation</dt><dd>${esc(member.alias || member.entity_id)} <span class="mono small muted">${esc(member.entity_id)}</span></dd>` : ""}
             <dt>Started</dt><dd class="mono">${esc(this._fullTime(run.started))}</dd>
@@ -7387,9 +7536,7 @@ class EventSimulatorPanel extends Base {
           <details class="raw">
             <summary>${run.trace ? "Raw trace" : "Raw run"} JSON</summary>
             <pre>${esc(JSON.stringify(raw, null, 2))}</pre>
-          </details>
-        </div>
-      </ha-card>`;
+          </details>`;
   }
 
   _fullTime(t) {
@@ -7757,6 +7904,7 @@ class EventSimulatorPanel extends Base {
     const hit = this._resultsHit(ev);
     if (hit?.run) {
       this._selectedRun = hit.run.index;
+      this._selectedSide = hit.side;
       return this._render();
     }
     const row = this._rowAt(ev.clientX, ev.clientY)?.dataset.row;
@@ -8120,15 +8268,25 @@ class EventSimulatorPanel extends Base {
     return findNearest(fireMarks(view, this._labels).map((m) => ({ x: scale.toX(m.t), mark: m })), x, 8)?.mark ?? null;
   }
 
+  /* The run (or else call) nearest the pointer on a Runs row, within reach: {run, side} or
+   * {call, side}. On a member's after lane `side` is "after"; the empty mark of a run only the
+   * other lane has stands for that run (#53). */
   _resultsHit(ev) {
     if (!this._result) return null;
     const svg = this._rowAt(ev.clientX, ev.clientY);
     if (svg?.dataset.row !== "results") return null;
-    const x = ev.clientX - svg.getBoundingClientRect().left;
+    const rect = svg.getBoundingClientRect();
+    const x = ev.clientX - rect.left;
     const scale = makeScale(this._view[0], this._view[1], this._width);
-    const run = findNearest(this._result.runs.map((r) => ({ x: scale.toX(r.started), run: r })), x, 10);
+    const row = svg.dataset.member == null ? null : this._comparison().rows[Number(svg.dataset.member)];
+    const side = row?.after && ev.clientY - rect.top >= RESULTS_H ? "after" : "before";
+    const part = row ? row[side] : this._result;
+    const runs = part.runs.map((r) => ({ x: scale.toX(r.started), run: r, side }));
+    const other = side === "after" ? "before" : "after";
+    for (const p of row?.after ? row.pairs : []) if (!p[side] && p[other]) runs.push({ x: scale.toX(p[other].started), run: p[other], side: other });
+    const run = findNearest(runs, x, 10);
     if (run) return run;
-    return findNearest(this._result.calls.map((c) => ({ x: scale.toX(c.t), call: c })), x, 4);
+    return findNearest(part.calls.map((c) => ({ x: scale.toX(c.t), call: c, side })), x, 4);
   }
 
   _showHover(ev) {
@@ -8150,8 +8308,10 @@ class EventSimulatorPanel extends Base {
       const unit = track ? this._unit(track) : "";
       const hit = this._trackAt(ev);
       const mark = hit ? this._markHit(hit, ev) : null;
-      // A simulated helper (#53): the sandbox's state as well, and what becomes of a recorded change.
+      // A simulated helper (#53): the sandbox's state as well (before and after the edit, once it
+      // replayed), and what becomes of a recorded change.
       const sim = this._simulatedStates(track);
+      const edited = this._afterStates(track);
       const interacting = sim || mark !== null ? this._interactingChain() : null;
       if (mark !== null) {
         overMark = true;
@@ -8163,9 +8323,12 @@ class EventSimulatorPanel extends Base {
           ${fate ? `<div class="small">${esc(fate)}</div>` : ""}
           <div class="muted small">drag to move this change · click to edit</div>`;
       } else {
-        const simSeg = sim && segmentAt(helperLane(sim, this._window.start, this._window.end).map((b) => ({ from: b.t0, to: b.t1, state: b.state })), t);
+        const at = (states) => segmentAt(helperLane(states, this._window.start, this._window.end).map((b) => ({ from: b.t0, to: b.t1, state: b.state })), t);
+        const simSeg = sim && at(sim);
+        const editSeg = edited && at(edited);
         html = `<div class="mono small">${esc(this._fullTime(t))}</div>
-          ${sim ? `<div>in the sandbox: <strong>${simSeg ? esc(simSeg.state) : "no data"}</strong></div>` : ""}
+          ${edited ? `<div>after the edit: <strong>${editSeg ? esc(editSeg.state) : "no data"}</strong></div>` : ""}
+          ${sim ? `<div>${edited ? "before the edit" : "in the sandbox"}: <strong>${simSeg ? esc(simSeg.state) : "no data"}</strong></div>` : ""}
           <div>${sim ? "recorded: " : ""}<strong>${seg ? esc(seg.state) : "no data"}</strong>${seg && track.numeric && !Number.isNaN(toNumber(seg.state)) && unit ? ` ${esc(unit)}` : ""}</div>
           ${seg ? `<div class="muted small">since ${esc(this._fullTime(seg.from))}</div>` : ""}
           ${track?.segments ? `<div class="muted small">drag to shift the whole track</div>` : ""}`;
@@ -8207,9 +8370,12 @@ class EventSimulatorPanel extends Base {
       if (hit?.run) {
         const r = hit.run;
         const member = this._runMember(r);
+        // With the edits replayed (#53): what became of this run.
+        const pair = this._comparison().after ? pairOf(this._comparison().pairs, hit.side, r) : null;
         html = `<div class="mono small">${esc(this._fullTime(r.started))}</div>
           ${member ? `<div class="small">${esc(member.alias || member.entity_id)}</div>` : ""}
-          <div><strong>${esc(outcomeText(r))}</strong></div>
+          <div><strong>${esc(outcomeText(r))}</strong>${pair ? ` <span class="muted small">${hit.side} the edit</span>` : ""}</div>
+          ${pair && pair.change !== "same" ? `<div class="small changes">${esc(CHANGE_TEXT[pair.change])}</div>` : ""}
           ${r.trigger ? `<div class="small">${esc(describeTrigger(r.trigger))}</div>` : ""}
           <div class="muted small">click for details</div>`;
       } else if (hit?.call) {
@@ -8332,7 +8498,7 @@ class EventSimulatorPanel extends Base {
   }
 
   _stepRun(delta) {
-    const runs = this._result?.runs || [];
+    const runs = this._result ? this._selectedResult().result.runs : [];
     const pos = runs.findIndex((r) => r.index === this._selectedRun);
     const next = runs[pos + delta];
     if (!next) return;
@@ -8792,6 +8958,17 @@ class EventSimulatorPanel extends Base {
       .ev.dropped.edited, .ev.dropped.sel { opacity: 1; }
       .ghost { opacity: .5; }
       .line.ghost { stroke: var(--secondary-text-color); stroke-dasharray: 4 3; }
+      .line.ghost.before { stroke: var(--primary-color); stroke-dasharray: 2 2; }
+      .lane-split { stroke: var(--divider-color); }
+      .diff-ring { fill: none; stroke: var(--primary-color); stroke-width: 1.5; stroke-dasharray: 3 2; }
+      .diff-gap { fill: none; stroke: var(--secondary-text-color); stroke-width: 1.5; stroke-dasharray: 2 2; }
+      .track-head .changes, #tip .changes { color: var(--primary-color); font-weight: 500; }
+      .chip.diff { background: rgba(var(--rgb-primary-color, 3, 169, 244), .15); color: var(--primary-color); }
+      .compare { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 8px; }
+      .compare .side { min-width: 0; padding: 0 10px 6px; border-left: 3px solid var(--divider-color); }
+      .compare .side.current { border-left-color: var(--primary-color); }
+      .compare .side-title { margin-top: 0; }
+      .compare .side-chip { margin-bottom: 6px; }
       .bus-mark.left-out { stroke-dasharray: 2 3; opacity: .3; }
       .label-editor.fire { border-left-color: var(--success-color, #43a047); }
       .label-editor.nofire { border-left-color: var(--error-color, #db4437); }
@@ -8804,6 +8981,7 @@ class EventSimulatorPanel extends Base {
         .track-head .eid { display: none; }
         dl { grid-template-columns: 1fr; gap: 0; }
         dt { margin-top: 6px; }
+        .compare { grid-template-columns: 1fr; }
       }
     `;
   }
