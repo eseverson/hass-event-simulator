@@ -7367,7 +7367,9 @@ class EventSimulatorPanel extends Base {
     // No badges until the first chain is in, so none flips from replayed to simulated.
     const chain = this._mode === "replay" && !(this._chainBusy && !this._chain) ? this._replayChain() : null;
     const member = chain?.automations.find((a) => a.entity_id === track.entity_id);
-    const name = track.entity_id === this._entityId ? "This automation (enabled state)" : member ? `${member.alias} (enabled state)` : this._friendlyName(track.entity_id);
+    // The selected automation's is named by its alias too, as the members' are.
+    const own = track.entity_id === this._entityId || !!member;
+    const name = own ? `${member?.alias || this._aliasOf(track.entity_id)} (enabled state)` : this._friendlyName(track.entity_id);
     // A replay of one automation with nothing simulated badges nothing, as before chains, unless
     // the edit made a track stale.
     const shown = chain && trackBadge(track.entity_id, chain, this._staleSet());
