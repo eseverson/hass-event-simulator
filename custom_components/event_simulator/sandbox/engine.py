@@ -15,7 +15,7 @@ Timeline of a replay (all virtual time, see `vclock.py`)
 
 Runs that never let time move on
 --------------------------------
-Recorded service calls take no virtual time, so an automation that re-triggers itself (it fires an event, or makes a service call, that one of its own triggers listens for) can start run after run at one virtual instant and the clock never moves again. Where live Home Assistant stops such a loop itself the replay does too: a recorded call suspends its run as a live device call does (see `RecordingServiceRegistry`), so in `mode: single` the re-triggered run meets the first still running and is dropped. Where live Home Assistant would loop without end (`queued`, `restart`, or a run that re-triggers itself after its last call), the replay ends it and says so: an automation that starts `MAX_RUNS_PER_INSTANT` runs at one instant is turned off there, as `automation.turn_off` would (its runs in flight are stopped and its own recorded `on` no longer turns it back on), with a `runaway_loop` warning naming it, the instant and the count; its runs so far are kept and the rest of the scenario replays on. Automations of an interacting replay that set each other off without end (A turns a simulated boolean off, B turns it back on) are each turned off the same way at their own count. Independently, a wall-clock watchdog (scenario `time_limit_seconds`, default `DEFAULT_TIME_LIMIT`; the runner sets it under its own timeout) ends a replay still going at the limit, wherever virtual time stands: the window ends there, runs in flight are stopped, and a `time_limit` warning names each automation still running. A run stuck in code that never yields to the loop (a huge `repeat: count`) is cancelled to get there (see `_Watchdog`). Both are answers with the runs so far, not errors. `repeat: while` / `until` without a delay need neither: Home Assistant itself aborts them after 10000 iterations.
+Recorded service calls take no virtual time, so an automation that re-triggers itself (it fires an event, or makes a service call, that one of its own triggers listens for) can start run after run at one virtual instant and the clock never moves again. Where live Home Assistant stops such a loop itself the replay does too: a recorded call suspends its run as a live device call does (see `RecordingServiceRegistry`), so in `mode: single` the re-triggered run meets the first still running and is dropped. Where live Home Assistant would loop without end (`queued`, `restart`, or a run that re-triggers itself after its last call), the replay ends it and says so: an automation that starts `MAX_RUNS_PER_INSTANT` runs at one instant is turned off there, as `automation.turn_off` would, and stays off (its runs in flight are stopped, and neither its own recorded `on` nor, in an interacting replay, another automation's `automation.turn_on` / `toggle` turns it back on: such a call naming only it is recorded but not executed), with a `runaway_loop` warning naming it, the instant and the count; its runs so far are kept and the rest of the scenario replays on. Automations of an interacting replay that set each other off without end (A turns a simulated boolean off, B turns it back on) are each turned off the same way at their own count. Independently, a wall-clock watchdog (scenario `time_limit_seconds`, default `DEFAULT_TIME_LIMIT`; the runner sets it under its own timeout) ends a replay still going at the limit, wherever virtual time stands: the window ends there, runs in flight are stopped, and a `time_limit` warning names each automation still running. A run stuck in code that never yields to the loop (a huge `repeat: count`) is cancelled to get there (see `_Watchdog`). Both are answers with the runs so far, not errors. `repeat: while` / `until` without a delay need neither: Home Assistant itself aborts them after 10000 iterations.
 
 Runs are read from HA's own automation traces (captured as `trace_automation` stores them, so the stored-traces limit never drops one) and serialized with `as_extended_dict()`.
 
@@ -1113,7 +1113,10 @@ class _Replay:
             self._stop_runaway(automation)
 
     def _stop_runaway(self, automation: _Automation) -> None:
-        """Turn off an automation that keeps starting runs at one instant (stopping its runs in flight), and say so. The rest of the replay goes on."""
+        """Turn off an automation that keeps starting runs at one instant (stopping its runs in flight), and say so. The rest of the replay goes on.
+
+        It stays off: its own recorded `on` is not played (`_write_states`), a call naming only it is not executed (`executes`), and its `async_turn_on`, which `automation.turn_on` / `toggle` call on each entity they resolve to (a list, `all`, an area), is replaced with one that does nothing, so a call naming it with other automations turns only those on.
+        """
         automation.runaway = True
         message = (
             f"{automation.entity_id} started {automation.instant_runs} runs at {self.now().isoformat()} without virtual time moving on: it keeps "
@@ -1123,6 +1126,7 @@ class _Replay:
         self._warn(automation, "runaway_loop", message, self.now())
         automation.error = {"code": "runaway_loop", "message": message}
         self.hass.async_create_task(automation.entity.async_turn_off())
+        automation.entity.async_turn_on = _stay_off
 
     def hard_stopping(self) -> None:
         """The watchdog is about to cancel the code that keeps the loop from running; note whose run that is (called in that code's context).
@@ -1478,10 +1482,17 @@ class _Replay:
         if domain in self._simulated_domains:
             return True
         if domain == "automation":
-            return service in _SELF_SERVICES
+            return service in _SELF_SERVICES and not (service in ("turn_on", "toggle") and self._names_only_runaways(data, target))
         if domain == "homeassistant" and service in _GENERIC_SERVICES:
             return any(entity_id in self._simulated_ids or entity_id in self._by_entity_id for entity_id in _entity_ids(data, target))
         return False
+
+    def _names_only_runaways(self, data: dict[str, Any], target: dict[str, Any] | None) -> bool:
+        """Whether a call names automations turned off for running away (see `_stop_runaway`) and nothing else: entity ids only, no `all` and no area, device, floor or label."""
+        if any(key in source for source in (data, target or {}) for key in ("area_id", "device_id", "floor_id", "label_id")):
+            return False
+        ids = _entity_ids(data, target)
+        return bool(ids) and all((automation := self._by_entity_id.get(entity_id)) is not None and automation.runaway for entity_id in ids)
 
     def _record_call(
         self,
@@ -1754,6 +1765,10 @@ def _trigger_variables(steps: dict[str, list[dict[str, Any]]]) -> dict[str, Any]
         if path == "trigger" or path.startswith("trigger/"):
             return ((elements[0].get("changed_variables") or {}).get("trigger") or {}) if elements else {}
     return {}
+
+
+async def _stay_off(**_kwargs: Any) -> None:
+    """A runaway automation's `async_turn_on`: it stays off (see `_Replay._stop_runaway`)."""
 
 
 def _entity_ids(data: dict[str, Any], target: dict[str, Any] | None) -> list[str]:

@@ -22,6 +22,7 @@ from .test_engine_multi import multi
 
 PIR = "binary_sensor.hall_pir"
 DOOR = "binary_sensor.door"
+BUTTON = "binary_sensor.button"
 PRESENCE = "input_boolean.evening_presence"
 TIMER = "timer.hall_occupancy"
 LIGHT = "light.downstairs"
@@ -163,6 +164,41 @@ CASES: dict[str, dict[str, Any]] = {
         events=[change(60, PIR, "on")],
         traces="none",
     ),
+    # The ping-pong at 01:00 again; at 02:00 C tries to turn both back on and toggles the boolean that would restart it, and also turns on D, off at the start.
+    "revived_runaway": interacting(
+        [
+            {"id": "a", "alias": "A off", "triggers": [{"trigger": "state", "entity_id": PRESENCE, "to": "on"}], "actions": [{"action": "input_boolean.turn_off", "target": {"entity_id": PRESENCE}}]},
+            {
+                "id": "b",
+                "alias": "B on",
+                "triggers": [{"trigger": "state", "entity_id": PRESENCE, "to": "off"}, {"trigger": "state", "entity_id": PIR, "to": "on"}],
+                "actions": [{"action": "input_boolean.turn_on", "target": {"entity_id": PRESENCE}}],
+            },
+            {
+                "id": "c",
+                "alias": "C revives",
+                "triggers": [{"trigger": "state", "entity_id": BUTTON, "to": "on"}],
+                "actions": [
+                    {"action": "automation.toggle", "target": {"entity_id": "automation.a_off"}},
+                    {"action": "automation.turn_on", "target": {"entity_id": ["automation.b_on", "automation.d_door_light"]}},
+                    {"action": "input_boolean.toggle", "target": {"entity_id": PRESENCE}},
+                ],
+            },
+            {"id": "d", "alias": "D door light", "triggers": [{"trigger": "state", "entity_id": DOOR, "to": "on"}], "actions": [{"action": "light.turn_on", "target": {"entity_id": "light.hall"}}]},
+        ],
+        SIMULATED[:1],
+        initial_states={
+            PIR: {"state": "off"},
+            BUTTON: {"state": "off"},
+            DOOR: {"state": "off"},
+            PRESENCE: {"state": "off"},
+            "automation.d_door_light": {"state": "off", "attributes": {"id": "d", "friendly_name": "D door light"}},
+        },
+        events=[change(60, PIR, "on"), change(120, BUTTON, "on"), change(180, DOOR, "on")],
+        traces="summary",
+        # Kept low: without the rule the revived loop runs until this limit stops it.
+        time_limit_seconds=30,
+    ),
     "reload": interacting(
         [
             {
@@ -301,6 +337,18 @@ def test_ping_pong_between_chain_automations_is_a_runaway_loop(results):
     assert result["error"] is None, result["error"]
     assert "runaway_loop" in codes(result)
     assert any(item["error"] and item["error"]["code"] == "runaway_loop" for item in result["automations"])
+
+
+def test_a_runaway_automation_stays_off_when_another_turns_it_on(results):
+    result = results["revived_runaway"]
+    assert result["error"] is None, result["error"]
+    assert "time_limit" not in codes(result)
+    assert [item["error"] and item["error"]["code"] for item in result["automations"]] == ["runaway_loop", "runaway_loop", None, None]
+    # After the loop at 01:00, only C (02:00) and D (03:00) run: A and B stayed off through C's calls and the toggle that would have restarted them.
+    assert [(started, index) for started, index in runs(result) if started > at(60)] == [(at(120), 2), (at(180), 3)]
+    calls = {(call["domain"], call["service"]): call["executed"] for call in result["service_calls"] if call["automation"] == 2}
+    # A call naming only a runaway automation is not executed; one naming others too still is, for them.
+    assert calls == {("automation", "toggle"): False, ("automation", "turn_on"): True, ("input_boolean", "toggle"): True}
 
 
 def test_reload_calls_are_never_executed(results):
