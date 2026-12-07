@@ -265,19 +265,20 @@ test("reasonText says why a member is in the chain, naming the writer by its ali
   assert.equal(reasonText({ kind: "something_new", written_by: "automation.a" }, named), "is linked to Hall motion");
 });
 
-test("chainTrackIds: the selected automation's entities, then the simulated helpers, then the other members' reads, each once, cut at the limit", () => {
+test("chainTrackIds: the selected automation's entities, then the simulated helpers, the members' own, then the other members' reads, each once, cut at the limit", () => {
   const all = chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], chain, 50);
-  assert.deepEqual(all.ids, ["binary_sensor.door", "timer.hall_occupancy", "input_boolean.away", "sun.sun", "light.hall"]);
-  assert.equal(all.total, 5);
+  const members = ["automation.a", "automation.b", "automation.c"];
+  assert.deepEqual(all.ids, ["binary_sensor.door", "timer.hall_occupancy", "input_boolean.away", ...members, "sun.sun", "light.hall"]);
+  assert.equal(all.total, 8);
   const cut = chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], chain, 3);
   assert.deepEqual(cut.ids, ["binary_sensor.door", "timer.hall_occupancy", "input_boolean.away"]);
-  assert.equal(cut.total, 5);
+  assert.equal(cut.total, 8);
   assert.deepEqual(chainTrackIds(["x.y"], null, 50), { ids: ["x.y"], total: 1 });
-  assert.deepEqual(chainTrackIds([], chain, 50).ids, ["timer.hall_occupancy", "input_boolean.away", "sun.sun", "light.hall"]);
+  assert.deepEqual(chainTrackIds([], chain, 50).ids, ["timer.hall_occupancy", "input_boolean.away", ...members, "sun.sun", "light.hall"]);
   const alone = { ...chain, automations: [{ ...chain.automations[0], reads: ["binary_sensor.door"] }], simulated: [] };
   assert.deepEqual(chainTrackIds(["binary_sensor.door", "light.porch"], alone, 50).ids, ["binary_sensor.door", "light.porch"], "a chain of one keeps the root's own entities, action targets included");
   const noReads = { automations: [{ entity_id: "automation.a" }, { entity_id: "automation.b" }], simulated: [] };
-  assert.deepEqual(chainTrackIds([], noReads, 50).ids, [], "an answer without reads adds nothing");
+  assert.deepEqual(chainTrackIds([], noReads, 50).ids, ["automation.a", "automation.b"], "an answer without reads adds only the members' own entities");
 });
 
 test("droppedChanges: the indexes of the changes the sandbox recreates, on simulated and member tracks only", () => {
@@ -501,4 +502,25 @@ test("a bus event a member's run fired is recreated only when that member fires 
 
 test("scene calls of a chain have a heading of their own (ruling R23)", () => {
   assert.equal(warningLabel("chain_through_scene"), "The chain is not followed through scenes");
+});
+
+test("chainTrackIds loads every member's own entity after the simulated helpers, so its on/off restores and replays (ruling R24, the reviewer's probe)", () => {
+  const probe = {
+    automations: [
+      { entity_id: "automation.a", reads: ["binary_sensor.pir"], edited: false },
+      { entity_id: "automation.b", reads: [], edited: false },
+      { entity_id: "automation.c", reads: ["input_boolean.evening"], edited: false },
+    ],
+    simulated: [{ entity_id: "input_boolean.evening" }, { entity_id: "timer.hall" }],
+  };
+  const { ids } = chainTrackIds(["binary_sensor.pir", "input_boolean.evening", "timer.hall"], probe, 50);
+  assert.deepEqual(ids, ["binary_sensor.pir", "input_boolean.evening", "timer.hall", "automation.a", "automation.b", "automation.c"]);
+  const cut = chainTrackIds(["binary_sensor.pir"], probe, 4).ids;
+  assert.deepEqual(cut, ["binary_sensor.pir", "input_boolean.evening", "timer.hall", "automation.a"], "the helpers come before the members' own entities");
+  // A plain replay (one automation, nothing simulated) loads only its own entities, as before chains.
+  const alone = { automations: [probe.automations[0]], simulated: [] };
+  assert.deepEqual(chainTrackIds(["binary_sensor.pir"], alone, 50).ids, ["binary_sensor.pir"]);
+  // A chain of one that simulates its own helpers replays its own on/off too.
+  const own = { automations: [probe.automations[0]], simulated: [{ entity_id: "timer.hall" }] };
+  assert.deepEqual(chainTrackIds(["binary_sensor.pir"], own, 50).ids, ["binary_sensor.pir", "timer.hall", "automation.a"]);
 });

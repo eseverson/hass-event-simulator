@@ -10,6 +10,7 @@ import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
@@ -226,3 +227,32 @@ async def test_simulated_inputs_are_length_capped(hass: HomeAssistant, setup, ha
 
     assert not msg["success"]
     assert msg["error"]["code"] == "invalid_format"
+
+
+async def test_simulate_restores_a_members_recorded_off_under_its_live_entity_id(hass: HomeAssistant, setup, hass_ws_client):  # ruling R24
+    """B is renamed to automation.hall_light (its alias would make it automation.b) and was off at the window start: the panel sends its track, the registry snapshot carries its entry, so the sandbox's B is off and does not run when A turns the boolean on."""
+    er.async_get(hass).async_update_entity("automation.b", new_entity_id="automation.hall_light")
+    client = await hass_ws_client(hass)
+    scenario = {
+        "version": 1,
+        "start": "2026-10-04T00:00:00+00:00",
+        "end": "2026-10-04T02:00:00+00:00",
+        "automations": [AUTOMATION_A, AUTOMATION_B_LIVE],
+        "interacting": True,
+        "simulated": [{"entity_id": "input_boolean.presence", "domain": "input_boolean", "config": {"name": "Presence"}}],
+        "initial_states": {
+            "binary_sensor.door": {"state": "off", "attributes": {}},
+            "input_boolean.presence": {"state": "off", "attributes": {}},
+            "automation.hall_light": {"state": "off", "attributes": {"id": "b", "friendly_name": "B"}},
+        },
+        "events": [{"at": "2026-10-04T01:00:00+00:00", "entity_id": "binary_sensor.door", "state": "on", "attributes": {}}],
+    }
+
+    msg = await _call(client, {"type": "event_simulator/simulate", "scenario": scenario})
+
+    assert msg["success"], msg
+    result = msg["result"]
+    assert result["error"] is None, result["error"]
+    assert [item["entity_id"] for item in result["automations"]] == ["automation.a", "automation.hall_light"]
+    assert [run["automation"] for run in result["runs"]] == [0]
+    assert [state["state"] for state in result["helper_states"]["input_boolean.presence"]] == ["off", "on"]

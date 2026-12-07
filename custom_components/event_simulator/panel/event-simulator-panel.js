@@ -929,14 +929,19 @@ export function reasonText(reason, chain) {
 
 /* The entities a chain's tracks are for: the selected automation's own (`rootIds`, which for a chain of
  * one is all of it, action targets included) and, when it is edited, what the edit reads; then the
- * helpers the chain simulates; then what the other members read (`automations[].reads`, from the config
- * each is replayed with) and, for an edited one, what it reads live (`live`, see liveReads), since the
- * baseline replays that. Each once, at most `max`. {ids, total}: total before the cut. */
+ * helpers the chain simulates; then, for an interacting chain, every member's own entity, so its
+ * recorded on/off and `last_triggered` restore and replay (ruling R24); then what the other members
+ * read (`automations[].reads`, from the config each is replayed with) and, for an edited one, what it
+ * reads live (`live`, see liveReads), since the baseline replays that. Each once, at most `max`.
+ * {ids, total}: total before the cut. */
 export function chainTrackIds(rootIds, chain, max, live = {}) {
   const ids = new Set(rootIds || []);
-  const [root, ...others] = chain?.automations || [];
+  const members = chain?.automations || [];
+  const [root, ...others] = members;
   if (root?.edited) for (const id of root.reads || []) ids.add(id);
   for (const s of chain?.simulated || []) ids.add(s.entity_id);
+  // A plain replay (one automation, nothing simulated) keeps to its own entities, as before chains.
+  if (others.length || (chain?.simulated || []).length) for (const a of members) ids.add(a.entity_id);
   for (const a of others) for (const id of [...(a.reads || []), ...(a.edited ? (live || {})[a.entity_id] || [] : [])]) ids.add(id);
   return { ids: [...ids].slice(0, max), total: ids.size };
 }
