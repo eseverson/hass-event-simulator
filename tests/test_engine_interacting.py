@@ -1,0 +1,379 @@
+"""#53: interacting automations (`scenario.interacting`): the chain's helpers are Home Assistant's own integrations in the sandbox, and calls to them and to the chain's automations execute, so one automation's writes reach the next.
+
+The chain is the one from GitHub issue #1, without its sun condition: A turns on a presence boolean and starts an occupancy timer when the hall PIR goes on, B turns the boolean off when the timer finishes, C turns the downstairs light off when the boolean goes off. Same harness as test_engine.py: every scenario runs through a real child process.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+from datetime import datetime, timedelta
+from typing import Any
+
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
+import pytest
+
+from custom_components.event_simulator import history
+
+from .test_engine import run_child, ts, utc
+from .test_engine_fidelity import START, scenario
+from .test_engine_multi import multi
+
+PIR = "binary_sensor.hall_pir"
+DOOR = "binary_sensor.door"
+PRESENCE = "input_boolean.evening_presence"
+TIMER = "timer.hall_occupancy"
+LIGHT = "light.downstairs"
+TIMER_CONFIG = {"name": "Hall occupancy", "duration": "00:10:00", "restore": True}
+SIMULATED = [
+    {"entity_id": PRESENCE, "domain": "input_boolean", "config": {"name": "Evening presence"}},
+    {"entity_id": TIMER, "domain": "timer", "config": TIMER_CONFIG},
+]
+
+
+def at(minutes: float) -> datetime:
+    return utc(START) + timedelta(minutes=minutes)
+
+
+def change(minutes: float, entity_id: str, state: str) -> dict[str, Any]:
+    return {"at": at(minutes).isoformat(), "entity_id": entity_id, "state": state, "attributes": {}}
+
+
+def automation_a(timer_duration: str | None = None) -> dict[str, Any]:
+    start = {"action": "timer.start", "target": {"entity_id": TIMER}}
+    if timer_duration is not None:
+        start["data"] = {"duration": timer_duration}
+    return {
+        "id": "a",
+        "alias": "A presence on",
+        "triggers": [{"trigger": "state", "entity_id": PIR, "to": "on"}],
+        "actions": [{"action": "input_boolean.turn_on", "target": {"entity_id": PRESENCE}}, start],
+    }
+
+
+AUTOMATION_B = {
+    "id": "b",
+    "alias": "B presence off",
+    "triggers": [{"trigger": "event", "event_type": "timer.finished", "event_data": {"entity_id": TIMER}}],
+    "actions": [{"action": "input_boolean.turn_off", "target": {"entity_id": PRESENCE}}],
+}
+AUTOMATION_C = {
+    "id": "c",
+    "alias": "C lights off",
+    "triggers": [{"trigger": "state", "entity_id": PRESENCE, "to": "off"}],
+    "actions": [{"action": "light.turn_off", "target": {"entity_id": LIGHT}}],
+}
+
+
+def timer_state(state: str, **attributes: Any) -> dict[str, Any]:
+    """The timer's recorded state at the window start, with the attributes a live timer carries."""
+    return {"state": state, "attributes": {"duration": "0:10:00", "editable": False, "restore": True, "friendly_name": "Hall occupancy", **attributes}}
+
+
+def interacting(automations: list[Any], simulated: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+    built = multi(automations, **extra)
+    built["interacting"] = True
+    built["simulated"] = simulated
+    return built
+
+
+def abc_scenario(timer_duration: str | None = None, presence: str = "off", timer: dict[str, Any] | None = None, events: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """The A/B/C chain; by default the PIR goes on at 01:00 with the boolean off and the timer idle."""
+    return interacting(
+        [automation_a(timer_duration), AUTOMATION_B, AUTOMATION_C],
+        SIMULATED,
+        initial_states={PIR: {"state": "off"}, PRESENCE: {"state": presence, "attributes": {"friendly_name": "Evening presence"}}, TIMER: timer or timer_state("idle")},
+        events=[change(60, PIR, "on")] if events is None else events,
+    )
+
+
+def run_starts(result: dict[str, Any]) -> list[datetime | None]:
+    return [ts(run["started"]) for run in result["runs"]]
+
+
+def runs(result: dict[str, Any]) -> list[tuple[datetime | None, int]]:
+    return [(ts(run["started"]), run["automation"]) for run in result["runs"]]
+
+
+def states(result: dict[str, Any], entity_id: str) -> list[str]:
+    return [item["state"] for item in result["helper_states"][entity_id]]
+
+
+def codes(result: dict[str, Any]) -> list[str]:
+    return [warning["code"] for warning in result["warnings"]]
+
+
+# B is off at the window start and only fires once A turns it on.
+DOOR_LIGHT = {
+    "id": "b",
+    "alias": "B door light",
+    "triggers": [{"trigger": "state", "entity_id": DOOR, "to": "on"}],
+    "actions": [{"action": "light.turn_on", "target": {"entity_id": "light.hall"}}],
+}
+TURNS_ON_B = {
+    "id": "a",
+    "alias": "A enables B",
+    "triggers": [{"trigger": "state", "entity_id": PIR, "to": "on"}],
+    "actions": [{"action": "automation.turn_on", "target": {"entity_id": "automation.b_door_light"}}],
+}
+
+CASES: dict[str, dict[str, Any]] = {
+    "chain": abc_scenario(),
+    "longer_timer": abc_scenario(timer_duration="00:15:00"),
+    # Recorded at the start: the timer running, due at 00:04, and the boolean A turned on.
+    "running_timer": abc_scenario(presence="on", timer=timer_state("active", finishes_at=at(4).isoformat(), remaining="0:10:00"), events=[]),
+    # Paused with 3 minutes left: A's `timer.start` resumes it with those 3 minutes rather than its 10.
+    "paused_timer": abc_scenario(timer=timer_state("paused", remaining="0:03:00")),
+    # Due at 23:55 the day before: it ran out while Home Assistant was down, and finishes as the sandbox sets it up.
+    "overdue_timer": abc_scenario(presence="on", timer=timer_state("active", finishes_at=at(-5).isoformat(), remaining="0:10:00"), events=[]),
+    "off_at_start": interacting(
+        [TURNS_ON_B, DOOR_LIGHT],
+        [],
+        initial_states={PIR: {"state": "off"}, DOOR: {"state": "off"}, "automation.b_door_light": {"state": "off", "attributes": {"id": "b", "friendly_name": "B door light"}}},
+        events=[change(30, DOOR, "on"), change(31, DOOR, "off"), change(60, PIR, "on"), change(120, DOOR, "on")],
+    ),
+    # A turns B off through the generic service; B's own door trigger works until then.
+    "generic_turn_off": interacting(
+        [
+            {
+                "id": "a",
+                "alias": "A disables B",
+                "triggers": [{"trigger": "state", "entity_id": PIR, "to": "on"}],
+                "actions": [{"action": "homeassistant.turn_off", "target": {"entity_id": "automation.b_door_light"}}],
+            },
+            DOOR_LIGHT,
+        ],
+        [],
+        initial_states={PIR: {"state": "off"}, DOOR: {"state": "off"}},
+        events=[change(30, DOOR, "on"), change(31, DOOR, "off"), change(60, PIR, "on"), change(120, DOOR, "on")],
+    ),
+    "ping_pong": interacting(
+        [
+            {"id": "a", "alias": "A off", "triggers": [{"trigger": "state", "entity_id": PRESENCE, "to": "on"}], "actions": [{"action": "input_boolean.turn_off", "target": {"entity_id": PRESENCE}}]},
+            {
+                "id": "b",
+                "alias": "B on",
+                "triggers": [{"trigger": "state", "entity_id": PRESENCE, "to": "off"}, {"trigger": "state", "entity_id": PIR, "to": "on"}],
+                "actions": [{"action": "input_boolean.turn_on", "target": {"entity_id": PRESENCE}}],
+            },
+        ],
+        SIMULATED[:1],
+        initial_states={PIR: {"state": "off"}, PRESENCE: {"state": "off"}},
+        events=[change(60, PIR, "on")],
+        traces="none",
+    ),
+    "reload": interacting(
+        [
+            {
+                "id": "a",
+                "alias": "A reloads",
+                "triggers": [{"trigger": "state", "entity_id": PIR, "to": "on"}],
+                "actions": [{"action": "input_boolean.reload"}, {"action": "input_boolean.turn_on", "target": {"entity_id": PRESENCE}}],
+            }
+        ],
+        SIMULATED[:1],
+        initial_states={PIR: {"state": "off"}, PRESENCE: {"state": "off"}},
+        events=[change(60, PIR, "on")],
+    ),
+    "homeassistant_turn_on": interacting(
+        [
+            {
+                "id": "a",
+                "alias": "A generic",
+                "triggers": [{"trigger": "state", "entity_id": PIR, "to": "on", "id": "pir"}, {"trigger": "state", "entity_id": DOOR, "to": "on", "id": "door"}],
+                "actions": [
+                    {
+                        "choose": [
+                            {"conditions": [{"condition": "trigger", "id": "pir"}], "sequence": [{"action": "homeassistant.turn_on", "target": {"entity_id": [PRESENCE, "light.hall"]}}]},
+                            {"conditions": [{"condition": "trigger", "id": "door"}], "sequence": [{"action": "homeassistant.turn_off", "target": {"entity_id": "light.hall"}}]},
+                        ]
+                    }
+                ],
+            },
+            {"id": "c", "alias": "C porch", "triggers": [{"trigger": "state", "entity_id": PRESENCE, "to": "on"}], "actions": [{"action": "light.turn_on", "target": {"entity_id": "light.porch"}}]},
+        ],
+        SIMULATED[:1],
+        initial_states={PIR: {"state": "off"}, DOOR: {"state": "off"}, PRESENCE: {"state": "off"}},
+        events=[change(60, PIR, "on"), change(120, DOOR, "on")],
+    ),
+    "turns_itself_off": interacting(
+        [
+            {
+                "id": "a",
+                "alias": "A once",
+                "triggers": [{"trigger": "state", "entity_id": PIR, "to": "on"}],
+                "actions": [{"action": "light.turn_on", "target": {"entity_id": LIGHT}}, {"action": "automation.turn_off", "target": {"entity_id": "automation.a_once"}}],
+            }
+        ],
+        [],
+        initial_states={PIR: {"state": "off"}},
+        events=[change(60, PIR, "on"), change(61, PIR, "off"), change(120, PIR, "on")],
+    ),
+    # min above max: Home Assistant's own schema refuses it.
+    "helper_fails": interacting(
+        [automation_a()],
+        [{"entity_id": "input_number.level", "domain": "input_number", "config": {"name": "Level", "min": 10, "max": 0}}],
+        initial_states={PIR: {"state": "off"}},
+    ),
+    "single_automation": scenario(automation_a(), interacting=True, simulated=SIMULATED),
+    "simulated_alone": multi([automation_a(), AUTOMATION_B, AUTOMATION_C], simulated=SIMULATED),
+    "simulated_on_timeline": interacting([automation_a(), AUTOMATION_B, AUTOMATION_C], SIMULATED, initial_states={PRESENCE: {"state": "off"}}, events=[change(60, PRESENCE, "on")]),
+    "not_interacting": multi(
+        [automation_a(), AUTOMATION_B, AUTOMATION_C],
+        initial_states={PIR: {"state": "off"}, PRESENCE: {"state": "off"}, TIMER: timer_state("idle")},
+        events=[change(60, PIR, "on")],
+    ),
+}
+
+
+@pytest.fixture(scope="module")
+def results() -> dict[str, dict[str, Any]]:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = dict(zip(CASES, pool.map(run_child, CASES.values()), strict=True))
+    for name, (code, result, stderr) in outcomes.items():
+        assert code == 0, f"{name}: exit {code}\n{stderr[-4000:]}"
+        assert result is not None, f"{name}: no result\n{stderr[-4000:]}"
+    return {name: result for name, (_, result, _) in outcomes.items()}
+
+
+def test_chain_runs_through_real_helpers(results):
+    result = results["chain"]
+    assert result["error"] is None, result["error"]
+    assert runs(result) == [(at(60), 0), (at(70), 1), (at(70), 2)]
+    assert ("light", "turn_off") in {(call["domain"], call["service"]) for call in result["service_calls"] if call["automation"] == 2}
+    assert states(result, TIMER) == ["idle", "active", "idle"]
+    assert states(result, PRESENCE) == ["off", "on", "off"]
+    assert all(call["executed"] for call in result["service_calls"] if call["domain"] in ("input_boolean", "timer"))
+    assert not any(call["executed"] for call in result["service_calls"] if call["domain"] == "light")
+    assert not any("nested" in call for call in result["service_calls"])
+
+
+def test_edited_timer_duration_moves_the_downstream_runs(results):
+    assert run_starts(results["longer_timer"]) == [at(60), at(75), at(75)]
+
+
+def test_running_timer_at_window_start_resumes(results):
+    result = results["running_timer"]
+    assert result["error"] is None, result["error"]
+    assert runs(result) == [(at(4), 1), (at(4), 2)]
+    assert states(result, TIMER) == ["active", "idle"]
+    assert states(result, PRESENCE) == ["on", "off"]
+
+
+def test_paused_timer_at_window_start_keeps_remaining(results):
+    result = results["paused_timer"]
+    assert result["error"] is None, result["error"]
+    assert runs(result) == [(at(60), 0), (at(63), 1), (at(63), 2)]
+    assert states(result, TIMER) == ["paused", "active", "idle"]
+
+
+def test_overdue_timer_at_window_start_finishes_at_start(results):
+    result = results["overdue_timer"]
+    assert result["error"] is None, result["error"]
+    # Its `timer.finished` fires before the automations attach, so B misses it, as live automations do after a restart: they attach once Home Assistant has started.
+    assert runs(result) == []
+    assert states(result, TIMER) == ["idle"]
+    assert states(result, PRESENCE) == ["on"]
+
+
+def test_chain_automation_off_at_start_is_turned_on_by_another(results):
+    result = results["off_at_start"]
+    assert result["error"] is None, result["error"]
+    # The door at 00:30 finds B still off; A turns it on at 01:00, and the door at 02:00 runs it.
+    assert runs(result) == [(at(60), 0), (at(120), 1)]
+    (turn_on,) = [call for call in result["service_calls"] if call["domain"] == "automation"]
+    assert turn_on["executed"] is True
+    assert not any(call["executed"] for call in result["service_calls"] if call["domain"] == "light")
+
+
+def test_homeassistant_turn_off_on_a_chain_automation_turns_it_off(results):
+    result = results["generic_turn_off"]
+    assert result["error"] is None, result["error"]
+    # B fires for the door at 00:30; A turns it off at 01:00, so the door at 02:00 finds it off.
+    assert runs(result) == [(at(30), 1), (at(60), 0)]
+    shape = [(f"{call['domain']}.{call['service']}", call["executed"], call.get("nested", False)) for call in result["service_calls"] if call["automation"] == 0]
+    assert shape == [("homeassistant.turn_off", True, False), ("automation.turn_off", True, True)]
+
+
+def test_ping_pong_between_chain_automations_is_a_runaway_loop(results):
+    result = results["ping_pong"]
+    assert result["error"] is None, result["error"]
+    assert "runaway_loop" in codes(result)
+    assert any(item["error"] and item["error"]["code"] == "runaway_loop" for item in result["automations"])
+
+
+def test_reload_calls_are_never_executed(results):
+    result = results["reload"]
+    assert result["error"] is None, result["error"]
+    executed = {(call["domain"], call["service"]): call["executed"] for call in result["service_calls"]}
+    assert executed == {("input_boolean", "reload"): False, ("input_boolean", "turn_on"): True}
+    # Still there after the reload, so the turn_on reached it.
+    assert states(result, PRESENCE) == ["off", "on"]
+
+
+def test_homeassistant_turn_on_executes_when_it_targets_a_simulated_entity(results):
+    result = results["homeassistant_turn_on"]
+    assert result["error"] is None, result["error"]
+    shape = [(ts(call["at"]), call["automation"], f"{call['domain']}.{call['service']}", call["executed"], call.get("nested", False)) for call in result["service_calls"]]
+    # Its handler's per-domain calls go through the same execute-or-record rule and are marked nested; the run C starts from the boolean's change is its own.
+    assert sorted(shape, key=lambda item: (item[0], item[2])) == [
+        (at(60), 0, "homeassistant.turn_on", True, False),
+        (at(60), 0, "input_boolean.turn_on", True, True),
+        (at(60), 0, "light.turn_on", False, True),
+        (at(60), 1, "light.turn_on", False, False),
+        # Targeting no simulated entity, it is only recorded, as without `interacting`.
+        (at(120), 0, "homeassistant.turn_off", False, False),
+    ]
+    assert states(result, PRESENCE) == ["off", "on"]
+
+
+def test_an_automation_turning_itself_off_is_turned_off(results):
+    result = results["turns_itself_off"]
+    assert result["error"] is None, result["error"]
+    assert runs(result) == [(at(60), 0)]
+    assert "self_service_call" not in codes(result)
+
+
+def test_a_helper_that_does_not_set_up_is_helper_failed(results):
+    error = results["helper_fails"]["error"]
+    assert error["code"] == "helper_failed"
+    assert "input_number.level" in error["message"]
+
+
+async def test_a_ui_helpers_registry_entry_gives_way_to_the_simulated_helper(hass: HomeAssistant):
+    """A UI helper's registry entry (unique id = its storage id) holds the entity id; the simulated YAML helper must still come up under it, not as `<entity id>_2`."""
+    er.async_get(hass).async_get_or_create("input_boolean", "input_boolean", "a1b2c3", suggested_object_id="evening_presence")
+    built = abc_scenario()
+    timeline = list(dict.fromkeys([*built["initial_states"], *(event["entity_id"] for event in built["events"])]))
+    built["registry"] = history.async_registry_snapshot(hass, built["automations"][0], timeline)
+    assert PRESENCE in [entry["entity_id"] for entry in built["registry"]["entities"]]
+    code, result, stderr = await asyncio.get_running_loop().run_in_executor(None, run_child, built)
+    assert code == 0, stderr[-4000:]
+    assert result["error"] is None, result["error"]
+    assert states(result, PRESENCE) == ["off", "on", "off"]
+    assert runs(result) == [(at(60), 0), (at(70), 1), (at(70), 2)]
+
+
+def test_interacting_without_automations_is_invalid_scenario(results):
+    assert results["single_automation"]["error"]["code"] == "invalid_scenario"
+    assert "interacting" in results["single_automation"]["error"]["message"]
+
+
+def test_simulated_without_interacting_is_invalid_scenario(results):
+    assert results["simulated_alone"]["error"]["code"] == "invalid_scenario"
+    assert "simulated" in results["simulated_alone"]["error"]["message"]
+
+
+def test_timeline_events_on_simulated_entities_are_invalid_scenario(results):
+    error = results["simulated_on_timeline"]["error"]
+    assert error["code"] == "invalid_scenario"
+    assert PRESENCE in error["message"] and "simulated_inputs" in error["message"]
+
+
+def test_without_interacting_calls_are_recorded_only(results):
+    result = results["not_interacting"]
+    assert result["error"] is None, result["error"]
+    assert runs(result) == [(at(60), 0)]
+    assert [call["executed"] for call in result["service_calls"]] == [False, False]
+    assert result["helper_states"] == {}
