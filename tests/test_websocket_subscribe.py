@@ -218,6 +218,76 @@ async def test_a_newer_replay_on_the_same_connection_supersedes_the_old_one(
         assert await wait_gone(pid)
 
 
+async def subscribe_as(client, role: str | None) -> int:
+    message = {"type": SUBSCRIBE, "scenario": SIMULATE}
+    if role is not None:
+        message["role"] = role
+    await client.send_json_auto_id(message)
+    ack = await client.receive_json()
+    assert ack["type"] == "result" and ack["success"], ack
+    return ack["id"]
+
+
+async def test_baseline_and_after_roles_do_not_supersede_each_other(
+    hass: HomeAssistant, setup, hass_ws_client, tmp_path: Path
+):
+    """The panel replays the chain without and with the edit side by side; neither may cancel the other."""
+    client = await hass_ws_client(hass)
+
+    with patch.object(runner, "child_command", return_value=sleeper(tmp_path)):
+        await subscribe_as(client, "baseline")
+        await subscribe_as(client, "after")
+        pids = await wait_for_pids(tmp_path, 2)
+        await asyncio.sleep(0.2)
+
+        assert not any(gone(pid) for pid in pids)
+        # Nothing was superseded: the only message waiting would be an event.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(client.receive_json(), 0.3)
+
+
+async def test_same_role_supersedes(hass: HomeAssistant, setup, hass_ws_client, tmp_path: Path):
+    client = await hass_ws_client(hass)
+
+    with patch.object(runner, "child_command", return_value=sleeper(tmp_path)):
+        first = await subscribe_as(client, "after")
+        await subscribe_as(client, "baseline")
+        await wait_for_pids(tmp_path, 2)
+        await subscribe_as(client, "after")
+
+        superseded = await client.receive_json()
+
+    assert superseded["id"] == first
+    assert superseded["event"]["error"]["code"] == "superseded"
+
+
+async def test_no_role_supersedes_as_before(hass: HomeAssistant, setup, hass_ws_client, tmp_path: Path):
+    """A replay with no role is its own role: it replaces another roleless one and leaves the roled ones."""
+    client = await hass_ws_client(hass)
+
+    with patch.object(runner, "child_command", return_value=sleeper(tmp_path)):
+        await subscribe_as(client, "baseline")
+        first = await subscribe_as(client, None)
+        await wait_for_pids(tmp_path, 2)
+        await subscribe_as(client, None)
+
+        superseded = await client.receive_json()
+        assert superseded["id"] == first
+        assert superseded["event"]["error"]["code"] == "superseded"
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(client.receive_json(), 0.3)
+
+
+async def test_an_unknown_role_is_refused(hass: HomeAssistant, setup, hass_ws_client):
+    client = await hass_ws_client(hass)
+
+    await client.send_json_auto_id({"type": SUBSCRIBE, "scenario": SIMULATE, "role": "middle"})
+    msg = await client.receive_json()
+
+    assert not msg["success"]
+    assert msg["error"]["code"] == "invalid_format"
+
+
 async def test_closing_the_connection_kills_the_child(
     hass: HomeAssistant, setup, hass_ws_client, tmp_path: Path
 ):

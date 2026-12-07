@@ -22,7 +22,7 @@ from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.util import dt as dt_util
 from homeassistant.util.yaml import parse_yaml
 
-from . import device_triggers, history, runner
+from . import chain, device_triggers, history, runner
 from .const import DOMAIN
 from .history import (
     MAX_BUS_EVENTS,
@@ -35,6 +35,7 @@ from .history import (
 )
 from .packed import event_count, unpack_events
 from .runner import SandboxError
+from .sandbox.simulated import MAX_SIMULATED
 from .store import (
     HELPERS_SCHEMA,
     LABEL_SCHEMA,
@@ -98,6 +99,7 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_history)
     websocket_api.async_register_command(hass, ws_bus_events)
     websocket_api.async_register_command(hass, ws_device_lanes)
+    websocket_api.async_register_command(hass, ws_chain)
     websocket_api.async_register_command(hass, ws_calendar_events)
     websocket_api.async_register_command(hass, ws_scenarios_list)
     websocket_api.async_register_command(hass, ws_scenarios_get)
@@ -147,6 +149,8 @@ async def ws_device_lanes(hass, connection, msg: dict[str, Any]) -> None:
         vol.Required("entity_ids"): [cv.entity_id],
         vol.Required("start"): cv.datetime,
         vol.Required("end"): cv.datetime,
+        # Each initial state and event also carries `origin`: who wrote it (an automation run, a person, or nobody).
+        vol.Optional("origins", default=False): cv.boolean,
     }
 )
 @websocket_api.async_response
@@ -156,7 +160,7 @@ async def ws_history(hass, connection, msg: dict[str, Any]) -> None:
     connection.send_result(
         msg["id"],
         await history.async_get_timeline(
-            hass, msg["entity_ids"], msg["start"], msg["end"], max_window=MAX_SUGGEST_WINDOW
+            hass, msg["entity_ids"], msg["start"], msg["end"], max_window=MAX_SUGGEST_WINDOW, origins=msg["origins"]
         ),
     )
 
@@ -168,6 +172,7 @@ async def ws_history(hass, connection, msg: dict[str, Any]) -> None:
         vol.Required("start"): cv.datetime,
         vol.Required("end"): cv.datetime,
         vol.Optional("event_types"): [cv.string],
+        vol.Optional("origins", default=False): cv.boolean,
     }
 )
 @websocket_api.async_response
@@ -176,8 +181,49 @@ async def ws_bus_events(hass, connection, msg: dict[str, Any]) -> None:
     """The recorded bus events of the window (`history.async_get_bus_events`): what the panel's events lane shows, and a replay of an event-triggered automation fires."""
     connection.send_result(
         msg["id"],
-        await history.async_get_bus_events(hass, msg["start"], msg["end"], event_types=msg.get("event_types")),
+        await history.async_get_bus_events(
+            hass, msg["start"], msg["end"], event_types=msg.get("event_types"), origins=msg["origins"]
+        ),
     )
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): f"{DOMAIN}/chain",
+        vol.Required("entity_id"): cv.entity_id,
+        vol.Required("start"): cv.datetime,
+        vol.Required("end"): cv.datetime,
+        # The panel's edited configs, by automation entity id: a config dict or YAML text.
+        vol.Optional("configs", default=dict): {cv.entity_id: vol.Any(dict, str)},
+        vol.Optional("exclude", default=list): [cv.entity_id],
+    }
+)
+@websocket_api.async_response
+@_wrap
+async def ws_chain(hass, connection, msg: dict[str, Any]) -> None:
+    """The chain of automations an edit to `entity_id` sets off over the window, and what a replay of it simulates (`chain.async_get_chain`, up to `history.MAX_WINDOW` long).
+
+    A chain with more simulated helpers than the sandbox takes (`MAX_SIMULATED`) is refused with `too_many_simulated`, since the replay of it would be.
+    """
+    configs = {
+        entity_id: await hass.async_add_executor_job(parse_automation_yaml, config) if isinstance(config, str) else config
+        for entity_id, config in msg["configs"].items()
+    }
+    found = await chain.async_get_chain(
+        hass,
+        msg["entity_id"],
+        dt_util.as_utc(msg["start"]),
+        dt_util.as_utc(msg["end"]),
+        configs=configs,
+        exclude=msg["exclude"],
+    )
+    if (count := len(found["simulated"])) > MAX_SIMULATED:
+        raise SimulatorError(
+            "too_many_simulated",
+            f"This chain has {count} simulated helpers; the sandbox takes at most {MAX_SIMULATED}. Drop some automations from the chain to shrink it",
+        )
+    connection.send_result(msg["id"], found)
 
 
 @websocket_api.require_admin
@@ -270,12 +316,29 @@ def _aware_utc_iso(value: Any) -> str:
 
 # The sandbox's `traces` modes (sandbox/engine.py TRACE_MODES; the engine is child-only, so not imported here).
 TRACE_MODES = ("full", "summary", "none")
+# Automations one replay takes (sandbox/engine.py MAX_AUTOMATIONS) and kept helper inputs it takes (MAX_SIMULATED_INPUTS); the engine is child-only, so neither is imported here.
+MAX_AUTOMATIONS = 25
+MAX_SIMULATED_INPUTS = 10_000
+
+
+def _one_automation_key(scenario: dict[str, Any]) -> dict[str, Any]:
+    """Exactly one of `automation` (a single replay) and `automations` (a chain)."""
+    if ("automation" in scenario) == ("automations" in scenario):
+        raise vol.Invalid("a scenario takes exactly one of automation and automations")
+    return scenario
+
+
 # Only what the live side needs is checked here; the child validates the rest and answers with a structured error.
-SIMULATE_SCENARIO = vol.Schema(
+_SIMULATE_FIELDS = vol.Schema(
     {
         vol.Required("start"): _aware_utc_iso,
         vol.Required("end"): _aware_utc_iso,
-        vol.Required("automation"): vol.Any(dict, str),
+        vol.Optional("automation"): vol.Any(dict, str),
+        vol.Optional("automations"): vol.All([vol.Any(dict, str)], vol.Length(max=MAX_AUTOMATIONS)),
+        # Interacting replay (#53, with `automations`): the chain's helpers run as Home Assistant's own integrations (`simulated`: `[{entity_id, domain, config}]`, `chain` command), the kept recorded changes of them are `simulated_inputs`. The child checks the items.
+        vol.Optional("interacting"): bool,
+        vol.Optional("simulated"): vol.All(list, vol.Length(max=MAX_SIMULATED)),
+        vol.Optional("simulated_inputs"): vol.All(list, vol.Length(max=MAX_SIMULATED_INPUTS)),
         vol.Optional("core"): dict,
         vol.Optional("services"): dict,
         vol.Optional("initial_states", default=dict): dict,
@@ -292,6 +355,7 @@ SIMULATE_SCENARIO = vol.Schema(
     },
     extra=vol.ALLOW_EXTRA,
 )
+SIMULATE_SCENARIO = vol.All(_SIMULATE_FIELDS, _one_automation_key)
 
 
 @websocket_api.require_admin
@@ -318,18 +382,22 @@ async def ws_simulate(hass, connection, msg: dict[str, Any]) -> None:
 class _Replay:
     """A `simulate/subscribe` replay in flight; calling it (unsubscribe, connection close) cancels it."""
 
-    def __init__(self, task: asyncio.Task[None]) -> None:
+    def __init__(self, task: asyncio.Task[None], role: str | None = None) -> None:
         self.task = task
+        # What a newer replay on the connection must share to supersede this one (None: a replay sent with no role).
+        self.role = role
 
     def __call__(self) -> None:
         self.task.cancel()
 
 
-def _supersede(connection: websocket_api.ActiveConnection, kind: type[_Replay], message: str) -> None:
-    """Cancel every unfinished subscription of exactly `kind` on the connection and tell each it was `superseded` (newest wins)."""
+def _supersede(
+    connection: websocket_api.ActiveConnection, kind: type[_Replay], message: str, role: str | None = None
+) -> None:
+    """Cancel every unfinished subscription of exactly `kind` and `role` on the connection and tell each it was `superseded` (newest wins). No role is a role of its own."""
     for sub_id, sub in list(connection.subscriptions.items()):
         # A finished one has answered already and waits for the client's unsubscribe.
-        if type(sub) is kind and not sub.task.done():
+        if type(sub) is kind and sub.role == role and not sub.task.done():
             del connection.subscriptions[sub_id]
             sub()
             connection.send_message(
@@ -341,7 +409,12 @@ def _supersede(connection: websocket_api.ActiveConnection, kind: type[_Replay], 
 
 @websocket_api.require_admin
 @websocket_api.websocket_command(
-    {vol.Required("type"): f"{DOMAIN}/simulate/subscribe", vol.Required("scenario"): SIMULATE_SCENARIO}
+    {
+        vol.Required("type"): f"{DOMAIN}/simulate/subscribe",
+        vol.Required("scenario"): SIMULATE_SCENARIO,
+        # The panel replays a chain without the edit (`baseline`) and with it (`after`) at once; only a replay of the same role supersedes. None: as before roles existed.
+        vol.Optional("role"): vol.In(("baseline", "after")),
+    }
 )
 @callback
 def ws_simulate_subscribe(
@@ -349,11 +422,12 @@ def ws_simulate_subscribe(
 ) -> None:
     """Replay a scenario as a cancellable subscription: what the panel's auto-run uses.
 
-    Acknowledged at once; the outcome follows as one event, `{"result": ...}` or `{"error": {code, message[, stderr_tail]}}`. The subscription stays registered (inert) until the client unsubscribes, so the client's usual unsubscribe succeeds. Unsubscribing or closing the connection kills the child. Latest wins: a newer replay on the same connection supersedes (and kills) the one in flight, which gets a `superseded` error event, so a burst of edits holds at most one of the `runner.MAX_CONCURRENT` slots per connection.
+    Acknowledged at once; the outcome follows as one event, `{"result": ...}` or `{"error": {code, message[, stderr_tail]}}`. The subscription stays registered (inert) until the client unsubscribes, so the client's usual unsubscribe succeeds. Unsubscribing or closing the connection kills the child. Latest wins: a newer replay on the same connection with the same `role` (or with none) supersedes (and kills) the one in flight, which gets a `superseded` error event, so a burst of edits holds at most one of the `runner.MAX_CONCURRENT` slots per connection.
     """
     msg_id = msg["id"]
     connection.send_result(msg_id)
-    _supersede(connection, _Replay, "A newer replay replaced this one")
+    role = msg.get("role")
+    _supersede(connection, _Replay, "A newer replay replaced this one", role)
 
     async def replay() -> None:
         try:
@@ -366,7 +440,8 @@ def ws_simulate_subscribe(
     handle = _Replay(
         hass.async_create_background_task(
             replay(), f"{DOMAIN}.simulate:{msg_id}", eager_start=False
-        )
+        ),
+        role,
     )
     connection.subscriptions[msg_id] = handle
 
@@ -719,7 +794,7 @@ def _cut_short(replay: dict[str, Any], end: datetime) -> str | None:
 async def async_simulate(hass: HomeAssistant, scenario: dict[str, Any]) -> dict[str, Any]:
     """Replay a scenario (validated by SIMULATE_SCENARIO) in the sandbox and return its result.
 
-    `scenario.automation` may be a config dict or YAML text. `core` (time zone, location, units, Labs preview features), `registry` (the registry entries the automation can see), `device_triggers` (what its integration-specific device triggers read, `device_triggers.async_export`) and `services` default to this instance's own, so the panel need not send them. A refusal from the child (invalid scenario or automation) raises SimulatorError with the child's code.
+    `scenario.automation` may be a config dict or YAML text; `scenario.automations` (a chain, #53) a list of them, whose registry snapshot and device triggers cover every one. `core` (time zone, location, units, Labs preview features), `registry` (the registry entries the automation can see), `device_triggers` (what its integration-specific device triggers read, `device_triggers.async_export`) and `services` default to this instance's own, so the panel need not send them. A refusal from the child (invalid scenario or automation) raises SimulatorError with the child's code.
     """
     scenario = dict(scenario)
     check_window(dt_util.parse_datetime(scenario["start"]), dt_util.parse_datetime(scenario["end"]))
@@ -728,28 +803,37 @@ async def async_simulate(hass: HomeAssistant, scenario: dict[str, Any]) -> dict[
             "too_many_events", f"{count} events in the scenario; the limit is {MAX_EVENTS}"
         )
     scenario["events"], event_ids = await hass.async_add_executor_job(_scenario_events, scenario["events"])
-    entity_ids = set(scenario["initial_states"]) | set(event_ids)
+    # Kept recorded changes of the chain's helpers name entities too.
+    input_ids = [item.get("entity_id") for item in scenario.get("simulated_inputs") or () if isinstance(item, dict)]
+    entity_ids = set(scenario["initial_states"]) | set(event_ids) | set(input_ids)
     if (count := len(entity_ids)) > MAX_ENTITIES:
         raise SimulatorError(
             "too_many_entities", f"{count} entities in the scenario; the limit is {MAX_ENTITIES}"
         )
-    if isinstance(scenario["automation"], str):
-        scenario["automation"] = await hass.async_add_executor_job(
-            parse_automation_yaml, scenario["automation"]
-        )
+    if "automations" in scenario:
+        scenario["automations"] = [
+            await hass.async_add_executor_job(parse_automation_yaml, item) if isinstance(item, str) else item
+            for item in scenario["automations"]
+        ]
+        # What the registry snapshot and the device triggers read: every automation of the chain, as Suggest mode's validation does.
+        read_config = {"automations": scenario["automations"]}
+    else:
+        if isinstance(scenario["automation"], str):
+            scenario["automation"] = await hass.async_add_executor_job(
+                parse_automation_yaml, scenario["automation"]
+            )
+        read_config = scenario["automation"]
     scenario.setdefault("core", history.async_core_config(hass))
     if "device_triggers" not in scenario:
         # What integration-specific device triggers (zha, ...) read live, for the sandbox to seed (#48).
-        scenario["device_triggers"] = await device_triggers.async_export(hass, scenario["automation"])
+        scenario["device_triggers"] = await device_triggers.async_export(hass, read_config)
     if "registry" not in scenario:
         timeline_ids = [
             entity_id
-            for entity_id in dict.fromkeys([*scenario["initial_states"], *event_ids])
+            for entity_id in dict.fromkeys([*scenario["initial_states"], *event_ids, *input_ids])
             if isinstance(entity_id, str)
         ]
-        scenario["registry"] = history.async_registry_snapshot(
-            hass, scenario["automation"], timeline_ids
-        )
+        scenario["registry"] = history.async_registry_snapshot(hass, read_config, timeline_ids)
     scenario.setdefault(
         "services",
         {domain: sorted(services) for domain, services in hass.services.async_services().items()},
