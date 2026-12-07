@@ -6,7 +6,7 @@ Automations link only through what the sandbox simulates: helper entities (`SIMU
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -174,6 +174,30 @@ def build_chain(
     return members, reasons, left_out
 
 
+def build_chains(
+    root: str, graphs: Sequence[Mapping[str, Node]], exclude: Collection[str], cap: int = MAX_AUTOMATIONS
+) -> tuple[list[str], dict[str, list[dict[str, Any]]], list[str]]:
+    """The chain from `root` over several graphs of the same automations, as `build_chain` gives it for one: `(members, reasons, left_out)`.
+
+    Ruling R22: `async_get_chain` passes the graph of the edited configs and that of the live ones, so an edit that cuts a link (A no longer writes what B reads) keeps B in the chain: both replays run it, and its runs show as lost. Members are those of the first graph's chain, then those only a later graph's chain reaches, each graph's in its own order; past `cap` the rest is `left_out`. A member's reasons are the links into it from the other members in any graph, the first graph's first. A graph without the root is skipped.
+    """
+    order: list[str] = []
+    found: list[dict[str, list[dict[str, Any]]]] = []
+    for nodes in graphs:
+        if root not in nodes:
+            continue
+        reached, reasons, _ = build_chain(root, nodes, exclude, cap=len(nodes))
+        order += [member for member in reached if member not in order]
+        found.append(reasons)
+    members, left_out = order[:cap], order[cap:]
+    kept = set(members)
+    out: dict[str, list[dict[str, Any]]] = {member: [] for member in members}
+    for reasons in found:
+        for member in members:
+            out[member] += [reason for reason in reasons.get(member, ()) if reason["written_by"] in kept and reason not in out[member]]
+    return members, out, left_out
+
+
 async def async_get_chain(
     hass: HomeAssistant,
     root: str,
@@ -184,22 +208,26 @@ async def async_get_chain(
 ) -> dict[str, Any]:
     """The chain an edit to `root` sets off over [start, end), and what a replay of it simulates (spec §2): `{automations, simulated, driven, live_runs, warnings}`.
 
-    `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times). Writes are counted from runs whose actions started in the window or up to `RUN_LOOKBACK` before it, and only where they fall in the window; `live_runs` holds only the runs that started in it. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, one whose settings differ from its window-start state gets `helper_config_changed`, and a running timer whose configured duration cannot be read gets `helper_config_uncertain` (see `_async_simulated`).
+    `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. With edits the chain is the union of the edited configs' chain and the live configs' (ruling R22, `build_chains`), and a helper either config of a member writes is simulated. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times). Writes are counted from runs whose actions started in the window or up to `RUN_LOOKBACK` before it, and only where they fall in the window; `live_runs` holds only the runs that started in it. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, one whose settings differ from its window-start state gets `helper_config_changed`, and a running timer whose configured duration cannot be read gets `helper_config_uncertain` (see `_async_simulated`).
     """
     start, end = dt_util.as_utc(start), dt_util.as_utc(end)
     check_window(start, end)
+    # The automation entities and their configs as written (`raw_config`), read as core's automation integration reads them itself (`websocket_config` and `_automations_with_x` in homeassistant/components/automation/__init__.py), as history.py `async_get_automation` does. Read only.
     component = hass.data.get(DATA_COMPONENT)
     live = {entity.entity_id: entity for entity in component.entities} if component is not None else {}
+    live_configs = {entity_id: entity.raw_config or {} for entity_id, entity in live.items()}
     edited = dict(configs or {})
-    used = {entity_id: entity.raw_config or {} for entity_id, entity in live.items()} | edited
+    used = live_configs | edited
     if root not in used:
         raise SimulatorError("not_found", f"No automation {root}")
 
     calls = {entity_id: list(_calls(config)) for entity_id, config in used.items()}
-    templated = {entity_id: [call for call in found if call.domain in SIMULATED_DOMAINS and call.templates] for entity_id, found in calls.items()}
-    runs, written = await get_instance(hass).async_add_executor_job(
-        partial(_read_runs, hass, start, end, {entity_id for entity_id, found in templated.items() if found})
-    )
+    # The live configs of the edited automations, for the live graph (ruling R22).
+    live_calls = {entity_id: list(_calls(live_configs[entity_id])) for entity_id in edited if entity_id in live_configs}
+    templated = {entity_id: _templated(found) for entity_id, found in calls.items()}
+    live_templated = {entity_id: _templated(found) for entity_id, found in live_calls.items()}
+    wanted = {entity_id for found in (templated, live_templated) for entity_id, items in found.items() if items}
+    runs, written = await get_instance(hass).async_add_executor_job(partial(_read_runs, hass, start, end, wanted))
     runs_of: dict[str, list[tuple[bytes, float]]] = {}
     for entity_id, context_id, started in runs:
         runs_of.setdefault(entity_id, []).append((context_id, started))
@@ -207,29 +235,47 @@ async def async_get_chain(
     def recorded_writes(entity_id: str) -> set[str]:
         return set().union(*(written.get(context_id, ()) for context_id, _ in runs_of.get(entity_id, ())))
 
-    nodes: dict[str, Node] = {}
-    for entity_id, config in used.items():
+    def node_of(entity_id: str, config: Mapping[str, Any], found_calls: list[_Call], found_templated: list[_Call]) -> Node:
         writes = config_writes(config)
         entities, automations = set(writes.entities), set(writes.automations)
-        for call in calls[entity_id]:
+        for call in found_calls:
             if call.registry:
                 found_entities, found_automations = _split_written(call, _registry_entities(hass, call.registry))
                 entities |= found_entities
                 automations |= found_automations
-        if domains := {call.domain for call in templated[entity_id]}:
+        if domains := {call.domain for call in found_templated}:
             entities |= {found for found in recorded_writes(entity_id) if _domain(found) in domains}
         if entities != writes.entities or automations != writes.automations:
             writes = replace(writes, entities=frozenset(entities), automations=frozenset(automations))
-        nodes[entity_id] = Node(frozenset(config_reads(hass, config)), writes, _event_triggers(config))
-    members, reasons, left_out = build_chain(root, nodes, exclude, MAX_AUTOMATIONS)
+        return Node(frozenset(config_reads(hass, config)), writes, _event_triggers(config))
 
-    unread = [context_id for member in members if not templated[member] for context_id, _ in runs_of.get(member, ())]
+    nodes = {entity_id: node_of(entity_id, config, calls[entity_id], templated[entity_id]) for entity_id, config in used.items()}
+    # Ruling R22: with edits, the live graph too, so an edit that cuts a link keeps what it cut off (both replays run it, and the edit shows its runs as lost). The edits' graph first: its members come first.
+    graphs = [nodes]
+    if edited:
+        graphs.append(
+            {
+                entity_id: node_of(entity_id, config, live_calls[entity_id], live_templated[entity_id]) if entity_id in live_calls else nodes[entity_id]
+                for entity_id, config in live_configs.items()
+            }
+        )
+    members, reasons, left_out = build_chains(root, graphs, exclude, MAX_AUTOMATIONS)
+
+    def merged(member: str, part: Callable[[Writes], frozenset[str]]) -> frozenset[str]:
+        """What the member writes (`part` of its writes) in either config."""
+        return frozenset().union(*(part(graph[member].writes) for graph in graphs if member in graph))
+
+    unread = [context_id for member in members if member not in wanted for context_id, _ in runs_of.get(member, ())]
     if unread:
         written |= await get_instance(hass).async_add_executor_job(partial(_read_writes, hass, unread, start, end))
 
     warnings: list[dict[str, str]] = []
     for member in members:
-        for call in templated[member]:
+        seen: set[tuple[str, tuple[str, ...]]] = set()
+        for call in [*templated.get(member, ()), *live_templated.get(member, ())]:
+            if (call.path, tuple(call.templates)) in seen:
+                continue
+            seen.add((call.path, tuple(call.templates)))
             observed = sorted(found for found in recorded_writes(member) if _domain(found) == call.domain)
             warnings.append(
                 _warning(
@@ -238,14 +284,14 @@ async def async_get_chain(
                 )
             )
     for member in members:
-        for script in sorted(nodes[member].writes.scripts):
+        for script in sorted(merged(member, lambda writes: writes.scripts)):
             warnings.append(
                 _warning("chain_through_script", f"{member} calls {script}: the chain is not followed through scripts, so whatever {script} changes is not simulated")
             )
     if left_out:
         warnings.append(_warning("chain_truncated", f"The chain holds at most {MAX_AUTOMATIONS} automations; left out: {', '.join(left_out)}"))
 
-    simulated, helper_warnings = await _async_simulated(hass, members, nodes, start)
+    simulated, helper_warnings = await _async_simulated(hass, members, {member: merged(member, lambda writes: writes.entities) for member in members}, start)
     warnings += helper_warnings
     simulated_ids = {item["entity_id"] for item in simulated}
     driven: dict[str, list[str]] = {}
@@ -273,14 +319,14 @@ async def async_get_chain(
     }
 
 
-async def _async_simulated(hass: HomeAssistant, members: list[str], nodes: Mapping[str, Node], start: datetime) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """The helpers the members write, each with its config from its live state and the members that write it, in entity id order; and the warnings about them.
+async def _async_simulated(hass: HomeAssistant, members: list[str], entities: Mapping[str, Collection[str]], start: datetime) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """The helpers the members write (`entities`, by member: in either config, ruling R22), each with its config from its live state and the members that write it, in entity id order; and the warnings about them.
 
     A timer that is not idle shows the duration of its current run, which `timer.start` can set, rather than its configured one (ruling R14): its `duration` then comes from its window-start state when that was idle, and otherwise stays the live one with a `helper_config_uncertain` warning.
     """
     writers: dict[str, list[str]] = {}
     for member in members:
-        for entity_id in sorted(nodes[member].writes.entities):
+        for entity_id in sorted(entities[member]):
             writers.setdefault(entity_id, []).append(member)
     simulated: list[dict[str, Any]] = []
     warnings: list[dict[str, str]] = []
@@ -424,6 +470,11 @@ def _walk(node: Any, path: str) -> Iterator[tuple[str, dict[str, Any]]]:
     elif isinstance(node, list):
         for index, value in enumerate(node):
             yield from _walk(value, f"{path}/{index}")
+
+
+def _templated(calls: Iterable[_Call]) -> list[_Call]:
+    """The helper-domain calls whose target is a template: what they write only the recorder can say."""
+    return [call for call in calls if call.domain in SIMULATED_DOMAINS and call.templates]
 
 
 def _calls(config: Mapping[str, Any]) -> Iterator[_Call]:

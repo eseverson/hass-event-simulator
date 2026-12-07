@@ -20,9 +20,11 @@ import {
   liveReads,
   loneChain,
   messageSizeError,
+  normalizeResult,
   parseTime,
   reasonText,
   refusedMembers,
+  resultRows,
   saveMessage,
   scenarioPayload,
   simulateSubscribeMessage,
@@ -422,4 +424,34 @@ test("chainTrackIds: an edited member keeps its live reads and adds the edit's, 
   // The root's own edit adds what it now reads; its own entities come first as before.
   const root = { ...chain, automations: chain.automations.map((a, i) => (i === 0 ? { ...a, edited: true, reads: ["binary_sensor.door", "sensor.lux"] } : a)) };
   assert.deepEqual(chainTrackIds(["binary_sensor.door"], root, 50, live).ids.slice(0, 2), ["binary_sensor.door", "sensor.lux"]);
+});
+
+test("an edit that cuts a link keeps the member it cut off in both replays, whose runs show as lost (ruling R22)", () => {
+  // A is edited to write input_boolean.other instead of input_boolean.evening, which B reads: the chain keeps B (from the live graph).
+  const liveA = { alias: "A", triggers: [{ trigger: "state", entity_id: "binary_sensor.pir", to: "on" }], actions: [{ action: "input_boolean.turn_on", target: { entity_id: "input_boolean.evening" } }] };
+  const editedA = { ...liveA, actions: [{ action: "input_boolean.turn_on", target: { entity_id: "input_boolean.other" } }] };
+  const cfgB = { alias: "B", triggers: [{ trigger: "state", entity_id: "input_boolean.evening", to: "on" }], actions: [{ action: "light.turn_on", target: { entity_id: "light.x" } }] };
+  const cut = {
+    automations: [
+      { entity_id: "automation.a", alias: "A", config: editedA, edited: true, reasons: [], reads: ["binary_sensor.pir"] },
+      { entity_id: "automation.b", alias: "B", config: cfgB, edited: false, reasons: [{ kind: "reads", entity_id: "input_boolean.evening", written_by: "automation.a" }], reads: ["input_boolean.evening"] },
+    ],
+    simulated: [
+      { entity_id: "input_boolean.evening", domain: "input_boolean", config: {}, written_by: ["automation.a"] },
+      { entity_id: "input_boolean.other", domain: "input_boolean", config: {}, written_by: ["automation.a"] },
+    ],
+    driven: [],
+    live_runs: {},
+    warnings: [],
+  };
+  const args = { chain: cut, start: START, end: END, tracks: [], busEvents: [], calendars: {}, lanes: null };
+  const baseline = buildChainScenario({ ...args, configs: { "automation.a": liveA, "automation.b": cfgB } });
+  const after = buildChainScenario({ ...args, configs: { "automation.a": editedA, "automation.b": cfgB } });
+  assert.deepEqual(baseline.automations, [liveA, cfgB]);
+  assert.deepEqual(after.automations, [editedA, cfgB], "B keeps its place, so runs compare by member (ruling R2)");
+  const runOf = (automation, at) => ({ automation, started: at, finished: at, outcome: "fired", trigger: { idx: 0 } });
+  const before = normalizeResult({ runs: [runOf(0, IN), runOf(1, IN)], service_calls: [] });
+  const edited = normalizeResult({ runs: [runOf(0, IN)], service_calls: [] });
+  const rows = resultRows(cut.automations, before, edited);
+  assert.deepEqual(rows.map((r) => r.pairs.map((p) => p.change)), [["same"], ["lost"]]);
 });

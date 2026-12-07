@@ -21,7 +21,7 @@ from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
 from custom_components.event_simulator import attribution, chain, history
-from custom_components.event_simulator.chain import Node, Writes, async_get_chain, build_chain, config_writes
+from custom_components.event_simulator.chain import Node, Writes, async_get_chain, build_chain, build_chains, config_writes
 from custom_components.event_simulator.history import SimulatorError
 
 # The issue's A: on motion, turns the evening boolean on and starts the hall timer; also a device light, an event and calls to another automation and a script.
@@ -171,6 +171,51 @@ def test_build_chain_cap_leaves_out_farthest_first():
     assert members == ["automation.a", "automation.b", "automation.c"]
     assert left_out == ["automation.d", "automation.e"]
     assert set(reasons) == set(members)
+
+
+# The probe of ruling R22: A turns input_boolean.evening on, which B reads; the edit retargets A's write to input_boolean.other.
+LIVE_A = {"triggers": [{"trigger": "state", "entity_id": "binary_sensor.pir", "to": "on"}], "actions": [{"action": "input_boolean.turn_on", "target": {"entity_id": "input_boolean.evening"}}]}
+EDITED_A = {"triggers": LIVE_A["triggers"], "actions": [{"action": "input_boolean.turn_on", "target": {"entity_id": "input_boolean.other"}}]}
+
+
+def subtractive_graphs() -> tuple[dict[str, Node], dict[str, Node]]:
+    """The edited graph and the live one of the probe."""
+    b = node(("input_boolean.evening",), config_writes({"actions": [{"action": "light.turn_off", "target": {"entity_id": "light.x"}}]}))
+    live = {"automation.a": node(("binary_sensor.pir",), config_writes(LIVE_A)), "automation.b": b}
+    return {**live, "automation.a": node(("binary_sensor.pir",), config_writes(EDITED_A))}, live
+
+
+def test_build_chains_keeps_what_an_edit_no_longer_reaches():  # ruling R22
+    """The edited graph alone loses B, so neither replay would run it; the union keeps B, whose runs the edit then shows as lost."""
+    edited, live = subtractive_graphs()
+    assert build_chain("automation.a", edited, ())[0] == ["automation.a"]
+
+    members, reasons, left_out = build_chains("automation.a", [edited, live], ())
+
+    assert members == ["automation.a", "automation.b"]
+    assert reasons["automation.b"] == [{"kind": "reads", "entity_id": "input_boolean.evening", "written_by": "automation.a"}]
+    assert left_out == []
+
+
+def test_build_chains_puts_the_first_graphs_members_first_and_caps_the_union():  # ruling R22
+    """The edit makes A write ac instead of ab: c (edited graph) comes before b (live graph only), and the cap leaves b out; reasons from both graphs, only from members."""
+    edited = {
+        "automation.a": node((), writes(entities={"input_boolean.ac"})),
+        "automation.b": node(("input_boolean.ab",), writes(entities={"input_boolean.c2"})),
+        "automation.c": node(("input_boolean.ac", "input_boolean.c2")),
+    }
+    live = {**edited, "automation.a": node((), writes(entities={"input_boolean.ab"}))}
+
+    assert build_chains("automation.a", [edited, live], ())[0] == ["automation.a", "automation.c", "automation.b"]
+    members, reasons, left_out = build_chains("automation.a", [edited, live], (), cap=2)
+
+    assert (members, left_out) == (["automation.a", "automation.c"], ["automation.b"])
+    assert reasons["automation.c"] == [{"kind": "reads", "entity_id": "input_boolean.ac", "written_by": "automation.a"}]
+    full = build_chains("automation.a", [edited, live], ())[1]
+    assert full["automation.c"] == [
+        {"kind": "reads", "entity_id": "input_boolean.ac", "written_by": "automation.a"},
+        {"kind": "reads", "entity_id": "input_boolean.c2", "written_by": "automation.b"},
+    ]
 
 
 # --- live side -----------------------------------------------------------------------------------
@@ -494,7 +539,7 @@ async def test_chain_warns_when_a_running_timer_duration_cannot_be_read(hass: Ho
 
 
 async def test_chain_edited_config_brings_in_new_readers(hass: HomeAssistant):
-    """The edit makes A write input_boolean.new: its reader D joins. A draft config with no live automation takes part too."""
+    """The edit makes A write input_boolean.new: its reader D joins. A draft config with no live automation takes part too. input_boolean.old, which live A still writes, stays simulated (ruling R22): the baseline replays live A."""
     a = automation("a", [on("binary_sensor.door")], [turn_on("input_boolean.old")])
     d = automation("d", [on("input_boolean.new")], [turn_on("light.d", "light")])
     await setup(hass, [a, d], input_boolean={"old": {}, "new": {}})
@@ -510,8 +555,25 @@ async def test_chain_edited_config_brings_in_new_readers(hass: HomeAssistant):
     ]
     assert result["automations"][0]["config"] == edited
     assert [item["reads"] for item in result["automations"]] == [["binary_sensor.door"], ["input_boolean.new"], ["input_boolean.new"]]
-    assert [item["entity_id"] for item in result["simulated"]] == ["input_boolean.new"]
+    assert [item["entity_id"] for item in result["simulated"]] == ["input_boolean.new", "input_boolean.old"]
     assert result["live_runs"] == {"automation.a": [], "automation.d": [], "automation.draft": []}
+
+
+async def test_chain_keeps_the_members_an_edit_no_longer_reaches(hass: HomeAssistant):  # ruling R22
+    """A is edited to write input_boolean.other instead of input_boolean.evening: B, which reads evening, stays (from the live graph), unedited; both helpers are simulated, each written by A."""
+    a = automation("a", [on("binary_sensor.pir")], [turn_on("input_boolean.evening")])
+    b = automation("b", [on("input_boolean.evening")], [turn_on("light.x", "light")])
+    await setup(hass, [a, b], input_boolean={"evening": {}, "other": {}})
+    edited = automation("a", [on("binary_sensor.pir")], [turn_on("input_boolean.other")])
+
+    result = await async_get_chain(hass, "automation.a", *window(), configs={"automation.a": edited})
+
+    assert [(item["entity_id"], item["edited"], item["reasons"]) for item in result["automations"]] == [
+        ("automation.a", True, []),
+        ("automation.b", False, [{"kind": "reads", "entity_id": "input_boolean.evening", "written_by": "automation.a"}]),
+    ]
+    assert result["automations"][0]["config"] == edited
+    assert [(item["entity_id"], item["written_by"]) for item in result["simulated"]] == [("input_boolean.evening", ["automation.a"]), ("input_boolean.other", ["automation.a"])]
 
 
 async def test_chain_reports_driven_entities_and_live_runs(hass: HomeAssistant, freezer: FrozenDateTimeFactory, start: datetime, lights: None):
