@@ -254,7 +254,14 @@ async def async_get_chain(
             driven.setdefault(entity_id, []).append(member)
     return {
         "automations": [
-            {"entity_id": member, "alias": _member_alias(live.get(member), used[member], member), "config": used[member], "edited": member in edited, "reasons": reasons[member]}
+            {
+                "entity_id": member,
+                "alias": _member_alias(live.get(member), used[member], member),
+                "config": used[member],
+                "edited": member in edited,
+                "reasons": reasons[member],
+                "reads": sorted(nodes[member].reads),
+            }
             for member in members
         ],
         "simulated": simulated,

@@ -66,7 +66,7 @@ The `history` and `bus_events` websocket commands take `origins: true` and pass 
 
 ```json
 {
-  "automations": [{"entity_id", "alias", "config", "edited": false, "reasons": [{"kind": "reads", "entity_id": "input_boolean.evening_presence", "written_by": "automation.a"}]}],
+  "automations": [{"entity_id", "alias", "config", "edited": false, "reasons": [{"kind": "reads", "entity_id": "input_boolean.evening_presence", "written_by": "automation.a"}], "reads": ["input_boolean.evening_presence"]}],
   "simulated": [{"entity_id", "domain", "config", "written_by": ["automation.a"]}],
   "driven": [{"entity_id", "written_by": ["automation.c"]}],
   "live_runs": {"automation.a": ["2026-12-05T18:02:11+00:00", "..."]},

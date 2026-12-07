@@ -308,7 +308,7 @@ async def test_chain_simulates_root_own_helpers_with_no_other_member(hass: HomeA
 
     result = await async_get_chain(hass, "automation.cooldown", *window())
 
-    assert result["automations"] == [{"entity_id": "automation.cooldown", "alias": "COOLDOWN", "config": cooldown, "edited": False, "reasons": []}]
+    assert result["automations"] == [{"entity_id": "automation.cooldown", "alias": "COOLDOWN", "config": cooldown, "edited": False, "reasons": [], "reads": ["binary_sensor.door", "timer.cooldown"]}]
     assert result["simulated"] == [
         {"entity_id": "timer.cooldown", "domain": "timer", "config": {"name": "Cooldown", "duration": "0:10:00", "restore": True}, "written_by": ["automation.cooldown"]}
     ]
@@ -509,6 +509,7 @@ async def test_chain_edited_config_brings_in_new_readers(hass: HomeAssistant):
         ("automation.draft", "Draft", True),
     ]
     assert result["automations"][0]["config"] == edited
+    assert [item["reads"] for item in result["automations"]] == [["binary_sensor.door"], ["input_boolean.new"], ["input_boolean.new"]]
     assert [item["entity_id"] for item in result["simulated"]] == ["input_boolean.new"]
     assert result["live_runs"] == {"automation.a": [], "automation.d": [], "automation.draft": []}
 
