@@ -6,7 +6,11 @@ import os
 
 import pytest
 
-pytest_plugins = "pytest_homeassistant_custom_component"
+try:
+    # Core's own harness (2026.11 on) loads itself through its entry point.
+    import pytest_homeassistant  # noqa: F401
+except ImportError:
+    pytest_plugins = "pytest_homeassistant_custom_component"
 
 
 @pytest.fixture(autouse=True)

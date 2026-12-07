@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
-from pytest_homeassistant_custom_component.common import async_fire_time_changed
-from pytest_homeassistant_custom_component.components.recorder.common import (
+from .harness import async_fire_time_changed
+from .harness import (
     async_wait_recording_done,
 )
 from sqlalchemy.exc import OperationalError

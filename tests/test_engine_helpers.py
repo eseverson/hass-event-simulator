@@ -13,7 +13,7 @@ from freezegun.api import FrozenDateTimeFactory
 from homeassistant.core import HomeAssistant, valid_entity_id
 from homeassistant.helpers import entity_registry as er
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+from .harness import MockConfigEntry, async_fire_time_changed
 
 from custom_components.event_simulator.sandbox.helpers import parse_helpers
 

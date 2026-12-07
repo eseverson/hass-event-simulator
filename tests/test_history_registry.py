@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from .harness import MockConfigEntry
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import (

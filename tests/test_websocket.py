@@ -8,8 +8,8 @@ from unittest.mock import patch
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
-from pytest_homeassistant_custom_component.components.recorder.common import (
+from .harness import MockConfigEntry
+from .harness import (
     async_wait_recording_done,
 )
 

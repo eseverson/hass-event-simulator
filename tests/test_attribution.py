@@ -9,8 +9,8 @@ from unittest.mock import ANY
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
-from pytest_homeassistant_custom_component.common import MockUser, async_fire_time_changed
-from pytest_homeassistant_custom_component.components.recorder.common import (
+from .harness import MockUser, async_fire_time_changed
+from .harness import (
     async_wait_recording_done,
 )
 
