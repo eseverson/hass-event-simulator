@@ -858,6 +858,7 @@ def _write_own_last_state(config_dir: str, scenario: _Scenario) -> None:
     """Store each automation's recorded on/off state at the window start as its last state, so it boots enabled or disabled as live HA restores it after a restart (`last_triggered` included); likewise each helper's recorded state (a derivative's value with its sensor data, as the sensor restores it) and each simulated helper's, its attributes as recorded (a timer's `finishes_at` and `remaining`, from which it resumes or finishes as it does after a restart)."""
     states = []
     extra: dict[str, Any] = {}
+    unbound: set[str] = set()
     for automation in scenario.automations:
         item = automation.own_initial
         if item is None or item.state not in (STATE_ON, STATE_OFF):
@@ -876,6 +877,7 @@ def _write_own_last_state(config_dir: str, scenario: _Scenario) -> None:
     for entity_id, domain, recorded in restored:
         if recorded is None or recorded["state"] in ("unknown", "unavailable"):
             continue
+        unbound.add(entity_id)
         last_changed = recorded["last_changed"] or scenario.start
         states.append(
             {
@@ -900,7 +902,12 @@ def _write_own_last_state(config_dir: str, scenario: _Scenario) -> None:
             {
                 "version": restore_state.STORAGE_VERSION,
                 "key": restore_state.STORAGE_KEY,
-                "data": [{"state": state, "extra_data": extra.get(state["entity_id"]), "last_seen": scenario.start.isoformat()} for state in states],
+                "data": [
+                    {"state": state, "extra_data": extra.get(state["entity_id"]), "last_seen": scenario.start.isoformat()}
+                    # A helper's registry entry from the snapshot is replaced by its own at setup (`_setup_helpers`, `_setup_simulated`). From 2026.11 restore state indexes a stored state by entity registry id, and one stored without `entity_registry_id` goes to the registry entry its entity id has when it loads (`restore_state.py::RestoreStateData._async_load_stored_states`), the snapshot's, so the helper's new entry would find nothing and it would come up at its default. Stored with `entity_registry_id: null` it stays indexed by entity id until the helper's entry is created, which binds it to that entry (`_async_entity_registry_entry_created`). Before 2026.11 the key is ignored (`StoredState.from_dict`).
+                    | ({"entity_registry_id": None} if state["entity_id"] in unbound else {})
+                    for state in states
+                ],
             },
             file,
         )
