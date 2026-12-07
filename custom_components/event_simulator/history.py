@@ -107,6 +107,10 @@ _QUOTED_ENTITY_ID = re.compile(r"""['"]([a-z0-9_]+\.[a-z0-9_]+)['"]""")
 _ENTITY_VALUED_KEYS = frozenset({"entity_id", "at", "after", "before", "above", "below", "zone"})
 # A state condition's `state` names an entity only for these domains (HA's own `INPUT_ENTITY_ID`); anything else is a literal state.
 _INPUT_ENTITY_ID = re.compile(r"^input_(?:select|text|number|boolean|datetime)\.[\da-z_]+$")
+# Config keys that hold what an action sends rather than what the automation reads: service-call payloads and targets, fired event data, variables (the sandbox engine's `_PAYLOAD_KEYS`).
+_PAYLOAD_KEYS = frozenset({"data", "data_template", "target", "variables", "event_data", "event_data_template", "response_variable", "metadata", "for_each"})
+# Keys that make an action a service call, whose own `entity_id` is a target.
+_CALL_KEYS = ("action", "service", "service_template")
 
 
 class SimulatorError(Exception):
@@ -191,6 +195,27 @@ def async_get_automation(hass: HomeAssistant, entity_id: str) -> dict[str, Any]:
     referenced |= _entity_valued_options(config)
     referenced |= _device_automation_entities(config)
     return {"config": config, "referenced_entities": sorted(_entity_ids(hass, referenced))}
+
+
+@callback
+def config_reads(hass: HomeAssistant, config: dict[str, Any]) -> set[str]:
+    """The entities an automation config reads, from the config alone (an edited one has no entity to ask): the `entity_id` and entity-valued options of its enabled triggers and conditions, those inside its actions included (`if`, `choose`, `wait_for_trigger`, ...), the entities of its device triggers and conditions, and the entities its templates read, wherever they are (as `async_get_automation` reads them). Never the entities its actions name as targets: service-call targets and payloads and the data of the events it fires are left out, as is everything else under `_PAYLOAD_KEYS`."""
+    read_side = _without_payloads(config)
+    references = _entity_valued_options(read_side) | _device_automation_entities(read_side)
+    references |= _template_entities(hass, _template_strings(config))
+    return _entity_ids(hass, references)
+
+
+def _without_payloads(node: Any) -> Any:
+    """A copy of the config without action payloads and targets (`_PAYLOAD_KEYS`, a service call's own `entity_id`) and without disabled parts."""
+    if isinstance(node, list):
+        return [_without_payloads(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    if node.get("enabled") is False:
+        return {}
+    call = any(isinstance(node.get(key), str) for key in _CALL_KEYS)
+    return {key: _without_payloads(value) for key, value in node.items() if key not in _PAYLOAD_KEYS and not (call and key == "entity_id")}
 
 
 def _entity_ids(hass: HomeAssistant, references: Iterable[str]) -> set[str]:

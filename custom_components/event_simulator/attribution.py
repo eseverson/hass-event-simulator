@@ -13,9 +13,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from homeassistant.components.automation import ATTR_SOURCE, EVENT_AUTOMATION_TRIGGERED
-# No public recorder API says which automation run made a row, so it is resolved the way core's logbook resolves "triggered by automation X": logbook/processor.py `ContextAugmenter` looks a row's `context_id_bin` up among rows read from these same tables, selected with the context columns of logbook/queries/common.py (`EVENT_COLUMNS`, `EVENT_COLUMNS_FOR_STATE_SELECT`), and logbook/processor.py turns `context_user_id_bin` back into a user id with `bytes_to_uuid_hex_or_none`. A lookup by context id forces `ix_events_context_id_bin` on MySQL / MariaDB as logbook/queries/common.py `apply_events_context_hints` does for its large context id selects. Read only. A schema this code does not expect raises SQLAlchemyError, which history.py turns into a `recorder_failed` SimulatorError.
+# No public recorder API says which automation run made a row, so it is resolved the way core's logbook resolves "triggered by automation X": logbook/processor.py `ContextAugmenter` looks a row's `context_id_bin` up among rows read from these same tables, selected with the context columns of logbook/queries/common.py (`EVENT_COLUMNS`, `EVENT_COLUMNS_FOR_STATE_SELECT`), and logbook/processor.py turns `context_user_id_bin` back into a user id with `bytes_to_uuid_hex_or_none`. A lookup by context id forces `ix_events_context_id_bin` / `ix_states_context_id_bin` on MySQL / MariaDB as logbook/queries/common.py `apply_events_context_hints` / `apply_states_context_hints` do for their large context id selects; the window's runs are read by event type and time, as logbook/queries/common.py `select_events_without_states` reads its event types. Read only. A schema this code does not expect raises SQLAlchemyError, which history.py turns into a `recorder_failed` SimulatorError.
 from homeassistant.components.recorder.db_schema import (
     EVENTS_CONTEXT_ID_BIN_INDEX,
+    STATES_CONTEXT_ID_BIN_INDEX,
     EventData,
     Events,
     EventTypes,
@@ -114,10 +115,60 @@ def _automation_runs(session: Session, context_ids: Iterable[bytes]) -> dict[byt
         for context_id, parent_id, started, event_type, shared, legacy in session.execute(statement).all():
             if event_type != EVENT_AUTOMATION_TRIGGERED:
                 continue
-            try:
-                data = json_loads(shared or legacy or "{}")
-            except ValueError:
-                continue
-            if isinstance(data, dict) and isinstance(entity_id := data.get(ATTR_ENTITY_ID), str) and started is not None:
+            data = _event_data(shared, legacy)
+            if isinstance(entity_id := data.get(ATTR_ENTITY_ID), str) and started is not None:
                 runs[context_id] = _Run(entity_id, started, ATTR_SOURCE in data, parent_id)
     return runs
+
+
+def read_window_runs(session: Session, start: datetime, end: datetime) -> list[tuple[str, bytes, float]]:
+    """Recorder executor: every automation run whose actions started in [start, end), oldest first, as `(entity_id, context_id_bin, time_fired_ts)` of its `automation_triggered`."""
+    rows = session.execute(
+        select(Events.context_id_bin, Events.time_fired_ts, EventData.shared_data, Events.event_data)
+        .select_from(Events)
+        .join(EventTypes, Events.event_type_id == EventTypes.event_type_id)
+        .outerjoin(EventData, Events.data_id == EventData.data_id)
+        .where(
+            EventTypes.event_type == EVENT_AUTOMATION_TRIGGERED,
+            Events.time_fired_ts >= start.timestamp(),
+            Events.time_fired_ts < end.timestamp(),
+        )
+        .order_by(Events.time_fired_ts)
+    ).all()
+    runs = []
+    for context_id, started, shared, legacy in rows:
+        if isinstance(entity_id := _event_data(shared, legacy).get(ATTR_ENTITY_ID), str) and context_id is not None:
+            runs.append((entity_id, context_id, started))
+    return runs
+
+
+def read_context_writes(session: Session, context_ids: Iterable[bytes], start: datetime, end: datetime) -> dict[bytes, set[str]]:
+    """Recorder executor: the entities each of `context_ids` wrote in (start, end), by context id: its state rows, the same window `read_state_contexts` reads.
+
+    Rows are found by context id alone and the window is checked here, so SQLite uses `ix_states_context_id_bin` rather than walking the window by time (the recorder never runs `ANALYZE`); a context holds the few rows one run wrote. `states_meta` is outer joined, which SQLite never reorders, so `states` stays the outer loop.
+    """
+    ids = list(set(context_ids))
+    start_ts, end_ts = start.timestamp(), end.timestamp()
+    written: dict[bytes, set[str]] = {}
+    for at in range(0, len(ids), CHUNK):
+        statement = (
+            select(States.context_id_bin, States.last_updated_ts, StatesMeta.entity_id)
+            .select_from(States)
+            .outerjoin(StatesMeta, States.metadata_id == StatesMeta.metadata_id)
+            .where(States.context_id_bin.in_(ids[at : at + CHUNK]))
+            .with_hint(States, f"FORCE INDEX ({STATES_CONTEXT_ID_BIN_INDEX})", dialect_name="mysql")
+            .with_hint(States, f"FORCE INDEX ({STATES_CONTEXT_ID_BIN_INDEX})", dialect_name="mariadb")
+        )
+        for context_id, updated, entity_id in session.execute(statement).all():
+            if entity_id is not None and updated is not None and start_ts < updated < end_ts:
+                written.setdefault(context_id, set()).add(entity_id)
+    return written
+
+
+def _event_data(shared: str | None, legacy: str | None) -> dict[str, Any]:
+    """A recorded event's data (`event_data.shared_data`, or the legacy `events.event_data` column), `{}` when it is not a JSON object."""
+    try:
+        data = json_loads(shared or legacy or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
