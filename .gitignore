@@ -4,3 +4,5 @@ __pycache__/
 .pytest_cache/
 .superpowers/
 .ruff_cache/
+# Written by core's pytest-homeassistant harness when a test sets up automations (default blueprints).
+tests/testing_config/
