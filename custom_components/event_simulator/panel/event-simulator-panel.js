@@ -4050,7 +4050,8 @@ class EventSimulatorPanel extends Base {
         this._setWindow(end - MAX_WINDOW, end, "7d");
         this._notice = [`Replay windows are at most ${MAX_WINDOW / DAY} days, so the window is now the last ${MAX_WINDOW / DAY} days of the Suggest one.`, this._notice].filter(Boolean).join(" ");
       }
-      if (!this._chain && !this._chainBusy) this._scheduleChain();
+      // The window or a config may have changed in Suggest mode, where no chain is asked for.
+      this._scheduleChain();
     }
     this._render();
   }
@@ -4132,7 +4133,12 @@ class EventSimulatorPanel extends Base {
 
   async _fetchChain(seq) {
     const root = this._chainRoot();
-    if (!root || seq !== this._chainSeq) return;
+    if (seq !== this._chainSeq) return;
+    // Suggest mode meanwhile: Replay asks again on the way back.
+    if (!root) {
+      this._chainBusy = false;
+      return;
+    }
     const { start, end } = this._window;
     let chain = null;
     let error = null;
@@ -4153,6 +4159,7 @@ class EventSimulatorPanel extends Base {
     }
     if (seq !== this._chainSeq) return;
     this._chainBusy = false;
+    if (this._chainRoot() !== root) return;
     if (chain) {
       this._chain = { ...chain, simulated: chain.simulated || [], driven: chain.driven || [], live_runs: chain.live_runs || {}, warnings: chain.warnings || [] };
       this._chainError = null;
