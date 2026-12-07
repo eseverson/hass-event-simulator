@@ -256,3 +256,35 @@ async def test_simulate_restores_a_members_recorded_off_under_its_live_entity_id
     assert [item["entity_id"] for item in result["automations"]] == ["automation.a", "automation.hall_light"]
     assert [run["automation"] for run in result["runs"]] == [0]
     assert [state["state"] for state in result["helper_states"]["input_boolean.presence"]] == ["off", "on"]
+
+
+async def test_simulated_input_without_a_string_entity_id_is_refused_by_the_sandbox(hass: HomeAssistant, setup, hass_ws_client):  # item 15
+    """A list where the entity id belongs is not counted as one (it is unhashable), and the child refuses it as it refuses any kept input naming no simulated helper."""
+    client = await hass_ws_client(hass)
+    scenario = abc_scenario()
+    scenario["simulated_inputs"] = [{"at": "2026-10-04T01:00:00+00:00", "entity_id": ["input_boolean.evening_presence"], "state": "on", "attributes": {}}]
+
+    msg = await _call(client, {"type": "event_simulator/simulate", "scenario": scenario})
+
+    assert not msg["success"]
+    assert msg["error"]["code"] == "invalid_scenario"
+
+
+async def test_chain_command_caps_the_dropped_automations(hass: HomeAssistant, setup, hass_ws_client):  # item 19
+    from custom_components.event_simulator.store import MAX_EXCLUDED
+
+    client = await hass_ws_client(hass)
+
+    msg = await _call(client, {"type": "event_simulator/chain", "entity_id": "automation.a", **window(), "exclude": [f"automation.x{n}" for n in range(MAX_EXCLUDED + 1)]})
+
+    assert not msg["success"]
+    assert msg["error"]["code"] == "invalid_format"
+
+
+def test_the_limits_copied_across_modules_agree():  # item 17
+    """The engine runs only in the child, so the live side copies its limits rather than importing them."""
+    from custom_components.event_simulator import store, websocket
+    from custom_components.event_simulator.sandbox import engine
+
+    assert engine.MAX_AUTOMATIONS == chain.MAX_AUTOMATIONS == store.MAX_AUTOMATIONS == websocket.MAX_AUTOMATIONS == websocket.MAX_SUGGESTIONS
+    assert engine.MAX_SIMULATED_INPUTS == websocket.MAX_SIMULATED_INPUTS

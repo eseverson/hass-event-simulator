@@ -50,11 +50,14 @@ HELPER_DOMAINS = ("trend", "derivative")
 MAX_HELPERS = 20
 # Automations one replay takes (sandbox/engine.py MAX_AUTOMATIONS; the engine is child-only, and websocket.py imports this module, so not imported here).
 MAX_AUTOMATIONS = 25
+# Automations dropped from one chain: each drop lets the chain take in others, so this is several chains' worth, not one.
+MAX_EXCLUDED = 100
 
 __all__ = [
     "HELPERS_SCHEMA",
     "LABEL_SCHEMA",
     "MAX_EVENTS",
+    "MAX_EXCLUDED",
     "MAX_LABELS",
     "MAX_SCENARIOS",
     "MAX_STORED_EVENTS",
@@ -164,7 +167,7 @@ HELPERS_SCHEMA = vol.All(
 # The chain of interacting automations a scenario replays: the ones the user dropped from it, and the config of each member they edited.
 _CHAIN = vol.Schema(
     {
-        vol.Optional("excluded"): [cv.entity_id],
+        vol.Optional("excluded"): vol.All([cv.entity_id], vol.Length(max=MAX_EXCLUDED)),
         vol.Optional("configs"): vol.All({cv.entity_id: dict}, vol.Length(max=MAX_AUTOMATIONS)),
     }
 )

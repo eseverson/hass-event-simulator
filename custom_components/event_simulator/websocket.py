@@ -39,6 +39,7 @@ from .sandbox.simulated import MAX_SIMULATED
 from .store import (
     HELPERS_SCHEMA,
     LABEL_SCHEMA,
+    MAX_EXCLUDED,
     MAX_LABELS,
     SCENARIO_FIELDS,
     TOLERANCE_SCHEMA,
@@ -196,7 +197,7 @@ async def ws_bus_events(hass, connection, msg: dict[str, Any]) -> None:
         vol.Required("end"): cv.datetime,
         # The panel's edited configs, by automation entity id: a config dict or YAML text.
         vol.Optional("configs", default=dict): {cv.entity_id: vol.Any(dict, str)},
-        vol.Optional("exclude", default=list): [cv.entity_id],
+        vol.Optional("exclude", default=list): vol.All([cv.entity_id], vol.Length(max=MAX_EXCLUDED)),
     }
 )
 @websocket_api.async_response
@@ -803,8 +804,8 @@ async def async_simulate(hass: HomeAssistant, scenario: dict[str, Any]) -> dict[
             "too_many_events", f"{count} events in the scenario; the limit is {MAX_EVENTS}"
         )
     scenario["events"], event_ids = await hass.async_add_executor_job(_scenario_events, scenario["events"])
-    # Kept recorded changes of the chain's helpers name entities too.
-    input_ids = [item.get("entity_id") for item in scenario.get("simulated_inputs") or () if isinstance(item, dict)]
+    # Kept recorded changes of the chain's helpers name entities too. Only strings count: the child refuses an item whose entity_id is anything else (`invalid_scenario`).
+    input_ids = [entity_id for item in scenario.get("simulated_inputs") or () if isinstance(item, dict) and isinstance(entity_id := item.get("entity_id"), str)]
     entity_ids = set(scenario["initial_states"]) | set(event_ids) | set(input_ids)
     if (count := len(entity_ids)) > MAX_ENTITIES:
         raise SimulatorError(

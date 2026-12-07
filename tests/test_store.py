@@ -450,3 +450,11 @@ def test_chain_with_too_many_configs_is_refused():
         _FIELDS({**SCENARIO, "chain": {"configs": configs}})
     with pytest.raises(vol.Invalid):
         _FIELDS({**SCENARIO, "chain": {"excluded": ["not an entity id"]}})
+
+
+def test_chain_with_too_many_dropped_automations_is_refused():  # item 19
+    from custom_components.event_simulator.store import MAX_EXCLUDED
+
+    _FIELDS({**SCENARIO, "chain": {"excluded": [f"automation.a{i}" for i in range(MAX_EXCLUDED)]}})
+    with pytest.raises(vol.Invalid):
+        _FIELDS({**SCENARIO, "chain": {"excluded": [f"automation.a{i}" for i in range(MAX_EXCLUDED + 1)]}})
