@@ -503,8 +503,8 @@ def test_homeassistant_turn_on_executes_when_it_targets_a_simulated_entity(resul
     result = results["homeassistant_turn_on"]
     assert result["error"] is None, result["error"]
     shape = [(ts(call["at"]), call["automation"], f"{call['domain']}.{call['service']}", call["executed"], call.get("nested", False)) for call in result["service_calls"]]
-    # Its handler's per-domain calls go through the same execute-or-record rule and are marked nested; the run C starts from the boolean's change is its own.
-    assert sorted(shape, key=lambda item: (item[0], item[2])) == [
+    # Its handler's per-domain calls go through the same execute-or-record rule and are marked nested; the run C starts from the boolean's change is its own. The handler gathers its per-domain calls, and C's run starts from the first of them, so C's `light.turn_on` may be recorded before or after the handler's (2026.2.3 on Python 3.13 records it after, 2026.10 on Python 3.14 before): sorted by automation too.
+    assert sorted(shape, key=lambda item: (item[0], item[2], item[1])) == [
         (at(60), 0, "homeassistant.turn_on", True, False),
         (at(60), 0, "input_boolean.turn_on", True, True),
         (at(60), 0, "light.turn_on", False, True),
