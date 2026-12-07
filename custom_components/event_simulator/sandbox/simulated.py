@@ -15,8 +15,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-import math
 from datetime import datetime
+import math
 from typing import Any
 
 # The helper domains a replay runs for real.

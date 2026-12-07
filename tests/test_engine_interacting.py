@@ -464,7 +464,8 @@ def test_ping_pong_between_chain_automations_is_a_runaway_loop(results):
     result = results["ping_pong"]
     assert result["error"] is None, result["error"]
     assert "runaway_loop" in codes(result)
-    assert any(item["error"] and item["error"]["code"] == "runaway_loop" for item in result["automations"])
+    # Each is turned off at its own count, as the engine's docstring says.
+    assert [(item["entity_id"], item["error"] and item["error"]["code"]) for item in result["automations"]] == [("automation.a_off", "runaway_loop"), ("automation.b_on", "runaway_loop")]
 
 
 def test_a_runaway_automation_stays_off_when_another_turns_it_on(results):
@@ -587,7 +588,7 @@ def test_kept_manual_change_on_a_simulated_boolean_is_applied(results):
     assert kept_calls(result) == [(at(120), "input_boolean.turn_off", {"entity_id": PRESENCE}, True, None, None, "abc")]
     assert states(result, PRESENCE) == ["on", "off"]
     assert runs(result) == [(at(120), 2)]
-    # C's condition on `trigger.to_state.context.user_id` sees the person.
+    # C's trigger sees the person in `trigger.to_state.context.user_id`, as a condition testing it would.
     assert trigger_to_state(result["runs"][0])["context"]["user_id"] == "abc"
     assert codes(result) == []
 

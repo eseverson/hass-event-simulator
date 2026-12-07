@@ -7,8 +7,10 @@ shape `history.async_get_timeline` produces. The events are kept, and sent back 
 `get`, packed (see packed.py): the websocket refuses a message over 4 MiB, and a week of
 a chatty sensor is several times that as a plain list. A scenario saved in Suggest mode
 also keeps its labeled periods and options (`labels`, `suggest_options`); both are
-optional and stored only when present, so older scenarios load unchanged. A scenario that replays a chain of interacting automations also keeps
-the chain (`chain`): the automations dropped from it (`excluded`) and each edited member's config (`configs`); optional too.
+optional and stored only when present, so older scenarios load unchanged. A
+scenario that replays a chain of interacting automations also keeps the chain
+(`chain`): the automations dropped from it (`excluded`) and each edited member's
+config (`configs`); optional too.
 """
 
 from __future__ import annotations
