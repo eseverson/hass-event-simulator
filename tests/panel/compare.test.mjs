@@ -11,10 +11,12 @@ import {
   diffReplays,
   helperDivergence,
   memberIndexed,
+  memberRuns,
   normalizeResult,
   pairOf,
   pairRuns,
   resultRows,
+  runLanes,
   staleEntities,
 } from "../../custom_components/event_simulator/panel/event-simulator-panel.js";
 
@@ -280,4 +282,27 @@ test("normalizeResult keeps nested calls under the executed homeassistant.* call
   assert.equal(resultRows([{ entity_id: "automation.a" }, { entity_id: "automation.c" }], r)[0].before.calls.length, 1, "a row counts the homeassistant.* call once");
   // A nested call whose parent is not in the result is left out rather than counted.
   assert.equal(norm([], [raw[2]]).calls.length, 0);
+});
+
+test("runLanes puts each lane's label in a band of its own, clear of the run marks (smoke glitch 1)", () => {
+  const one = runLanes(false, 38);
+  assert.deepEqual(one.lanes.map((l) => [l.side, l.y, l.labelY]), [["before", 0, null]]);
+  assert.equal(one.height, 38);
+  const two = runLanes(true, 38);
+  assert.deepEqual(two.lanes.map((l) => l.side), ["before", "after"]);
+  // A run mark is drawn around y + 12 and reaches 9 px either way (the selection circle); a label's baseline sits above that.
+  for (const lane of two.lanes) assert.ok(lane.labelY + 2 <= lane.y + 12 - 9, `the ${lane.side} label clears its marks`);
+  assert.ok(two.lanes[1].y - two.lanes[1].labelY < 38, "each label sits over its own lane");
+  assert.equal(two.height, 2 * (38 + two.band));
+  assert.equal(two.sideAt(two.lanes[1].top - 1), "before");
+  assert.equal(two.sideAt(two.lanes[1].top), "after");
+  assert.equal(one.sideAt(37), "before");
+});
+
+test("memberRuns: a run's place counts among its own automation's runs (smoke glitch 2)", () => {
+  const runs = norm([run(0, 0), run(1, 1000), run(0, 2000), run(1, 3000)]).runs;
+  const firstOfB = runs[1];
+  assert.deepEqual(memberRuns(runs, firstOfB).map((r) => r.started), [T0 + 1000, T0 + 3000], "B's first run is run 1 of 2, not 2 of 4");
+  assert.deepEqual(memberRuns(runs, runs[0]).map((r) => r.index), [0, 2]);
+  assert.deepEqual(memberRuns(runs, null), []);
 });

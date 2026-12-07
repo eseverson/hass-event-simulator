@@ -1170,6 +1170,25 @@ export function resultRows(members, before, after = null) {
   return asList(members).map((m, i) => ({ index: i, entity_id: m.entity_id, alias: m.alias || m.entity_id, before: part(before, i), after: part(after, i), pairs: diff ? (diff[i] ?? []) : null }));
 }
 
+/* The runs of the automation `run` belongs to, in order: where "Run N of M" counts and the
+ * previous / next buttons step (#53: a chain's results hold every member's runs). */
+export function memberRuns(runs, run) {
+  if (!run) return [];
+  return asList(runs).filter((r) => r.automation === run.automation);
+}
+
+/* How a member's Runs row is laid out (#53): one lane `laneH` tall, or with an after replay a
+ * before and an after lane, each under a `band` px strip that holds its label, so a run at the far
+ * left never draws over it. {height, band, lanes: [{side, top, y, labelY}], sideAt(offsetY)}: a
+ * lane's marks go from `y` (the lane's top without its label strip), `labelY` is the label's
+ * baseline (null without labels), and `sideAt` is the lane a pointer `offsetY` px down is over. */
+export function runLanes(split, laneH, band = 12) {
+  if (!split) return { height: laneH, band: 0, lanes: [{ side: "before", top: 0, y: 0, labelY: null }], sideAt: () => "before" };
+  const lane = (side, top) => ({ side, top, y: top + band, labelY: top + band - 3 });
+  const lanes = [lane("before", 0), lane("after", band + laneH)];
+  return { height: 2 * (band + laneH), band, lanes, sideAt: (offsetY) => (offsetY >= lanes[1].top ? "after" : "before") };
+}
+
 /* What changed among a row's pairs, in words: "2 lost, 1 added, ...", or "no change". */
 export function changeSummary(pairs) {
   const n = { lost: 0, added: 0, outcome: 0, calls: 0 };
@@ -4272,7 +4291,15 @@ class EventSimulatorPanel extends Base {
     this._hintSel = null;
     this._loadCalendars();
     this._loadBusEvents();
-    if (mode === "suggest") this._suggestScheduler.change();
+    if (mode === "suggest") {
+      // Suggest mode has no chain: a member left in the editor would show as the selected automation's config.
+      if (this._cfgFor) {
+        this._cfgFor = null;
+        this._cfgError = null;
+        this._renderConfig();
+      }
+      this._suggestScheduler.change();
+    }
     if (mode === "replay") {
       this._labelSel = null;
       const { start, end } = this._window;
@@ -5221,10 +5248,13 @@ class EventSimulatorPanel extends Base {
     else this._syncReady();
   }
 
+  /* Revert the config in the editor; a member's revert takes the editor back to the selected
+   * automation, so the next edit cannot land on the member unnoticed. */
   _revertConfig() {
     if (this._cfgFor) {
       this._memberEdits.delete(this._cfgFor);
       this._chainEdits++;
+      this._cfgFor = null;
     } else this._cfgDraft = null;
     this._cfgError = null;
     this._renderConfig();
@@ -7435,7 +7465,9 @@ class EventSimulatorPanel extends Base {
    * the results' status. */
   _memberRow(scale, row, named, first) {
     const split = !!row.after;
-    const height = split ? 2 * RESULTS_H : RESULTS_H;
+    const layout = runLanes(split, RESULTS_H);
+    const [beforeLane, afterLane] = layout.lanes;
+    const height = layout.height;
     const inView = (t) => t >= scale.t0 && t <= scale.t1;
     const lane = (side, part, y) => {
       let out = "";
@@ -7455,20 +7487,20 @@ class EventSimulatorPanel extends Base {
       }
       return out;
     };
-    let marks = this._gridLines(scale, height) + lane("before", row.before, 0);
+    let marks = this._gridLines(scale, height) + lane("before", row.before, beforeLane.y);
     let meta = `${this._legendHtml(row.before.runs)} · ${row.before.calls.length} service call${row.before.calls.length === 1 ? "" : "s"}`;
     if (split) {
-      marks += `<line x1="0" x2="${scale.width}" y1="${RESULTS_H}" y2="${RESULTS_H}" class="lane-split"/>${lane("after", row.after, RESULTS_H)}`;
+      marks += `<line x1="0" x2="${scale.width}" y1="${afterLane.top}" y2="${afterLane.top}" class="lane-split"/>${lane("after", row.after, afterLane.y)}`;
       for (const p of row.pairs) {
         if (p.change === "same") continue;
-        for (const [side, y] of [["before", 12], ["after", RESULTS_H + 12]]) {
+        for (const [side, y] of [["before", beforeLane.y + 12], ["after", afterLane.y + 12]]) {
           const run = p[side] ?? p[side === "before" ? "after" : "before"];
           if (!inView(run.started)) continue;
           const x = scale.toX(run.started);
           marks += p[side] ? `<circle cx="${x}" cy="${y}" r="8" class="diff-ring"/>` : `<circle cx="${x}" cy="${y}" r="5" class="diff-gap"/>`;
         }
       }
-      marks += `<text x="4" y="10" class="range-label">before</text><text x="4" y="${RESULTS_H + 10}" class="range-label">after</text>`;
+      marks += layout.lanes.map((l) => `<text x="4" y="${l.labelY}" class="range-label">${l.side}</text>`).join("");
       const changed = changeSummary(row.pairs);
       meta = `before: ${this._legendHtml(row.before.runs)} · after: ${this._legendHtml(row.after.runs)} · <span class="${changed === "no change" ? "" : "changes"}">${esc(changed)}</span>`;
     }
@@ -7584,12 +7616,14 @@ class EventSimulatorPanel extends Base {
       const text = shown.runs.length || result.runs.length ? "Click a run marker on the Runs row to see what happened." : "The automation did not run in this window.";
       return `<ha-card><div class="card-content">${warnings}<div class="empty">${text}</div></div></ha-card>`;
     }
-    const pos = shown.runs.indexOf(run);
+    // Counted among its own automation's runs: in a chain, B's first run is "Run 1 of 2", not "Run 2 of 6".
+    const siblings = memberRuns(shown.runs, run);
+    const pos = siblings.indexOf(run);
     const chip = (r) => `<span class="chip" style="background:${OUTCOME_STYLE[r.outcome].color};color:var(--text-primary-color, #fff)">${esc(outcomeText(r))}</span>`;
     const head = `
             <button class="icon" data-action="prev-run" ${pos <= 0 ? "disabled" : ""} aria-label="Previous run">‹</button>
-            <strong>Run ${pos + 1} of ${shown.runs.length}${after ? ` ${side} the edit` : ""}</strong>
-            <button class="icon" data-action="next-run" ${pos >= shown.runs.length - 1 ? "disabled" : ""} aria-label="Next run">›</button>
+            <strong>Run ${pos + 1} of ${siblings.length}${after ? ` ${side} the edit` : ""}</strong>
+            <button class="icon" data-action="next-run" ${pos >= siblings.length - 1 ? "disabled" : ""} aria-label="Next run">›</button>
             ${chip(run)}`;
     if (!after) {
       return `
@@ -8409,7 +8443,7 @@ class EventSimulatorPanel extends Base {
     const x = ev.clientX - rect.left;
     const scale = makeScale(this._view[0], this._view[1], this._width);
     const row = svg.dataset.member == null ? null : this._comparison().rows[Number(svg.dataset.member)];
-    const side = row?.after && ev.clientY - rect.top >= RESULTS_H ? "after" : "before";
+    const side = row?.after ? runLanes(true, RESULTS_H).sideAt(ev.clientY - rect.top) : "before";
     const part = row ? row[side] : this._result;
     const runs = part.runs.map((r) => ({ x: scale.toX(r.started), run: r, side }));
     const other = side === "after" ? "before" : "after";
@@ -8628,7 +8662,9 @@ class EventSimulatorPanel extends Base {
   }
 
   _stepRun(delta) {
-    const runs = this._result ? this._selectedResult().result.runs : [];
+    const all = this._result ? this._selectedResult().result.runs : [];
+    // Within the selected run's automation, as "Run N of M" counts.
+    const runs = memberRuns(all, all.find((r) => r.index === this._selectedRun));
     const pos = runs.findIndex((r) => r.index === this._selectedRun);
     const next = runs[pos + delta];
     if (!next) return;
