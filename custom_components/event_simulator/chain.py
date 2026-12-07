@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, S
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -76,6 +76,16 @@ class Node:
     event_triggers: tuple[tuple[str, dict[str, Any]], ...] = field(default=(), hash=False)
 
 
+class ChainResult(NamedTuple):
+    """What `build_chain` finds: the `members` (root first), each one's `reasons`, `left_out` past the cap, each member's `roles` and how many ancestors of the root there are (`upstream_count`)."""
+
+    members: list[str]
+    reasons: dict[str, list[dict[str, Any]]]
+    left_out: list[str]
+    roles: dict[str, str]
+    upstream_count: int
+
+
 @dataclass(slots=True)
 class _Call:
     """A service-call action: its slash path, service, and what its target names (entity ids lower-cased; the target's templates as written)."""
@@ -131,11 +141,17 @@ def config_writes(config: Mapping[str, Any]) -> Writes:
 
 
 def build_chain(
-    root: str, nodes: Mapping[str, Node], exclude: Collection[str], cap: int = MAX_AUTOMATIONS
-) -> tuple[list[str], dict[str, list[dict[str, Any]]], list[str]]:
-    """The chain from `root` (one of `nodes`): `(members, reasons, left_out)`.
+    root: str,
+    nodes: Mapping[str, Node],
+    exclude: Collection[str],
+    cap: int = MAX_AUTOMATIONS,
+    *,
+    include: Collection[str] = (),
+    upstream: bool = False,
+) -> ChainResult:
+    """The chain from `root` (one of `nodes`): `ChainResult(members, reasons, left_out, roles, upstream_count)`.
 
-    A links to B when A writes an entity B reads (`reads`), fires an event type B has an event trigger on whose `event_data` it can match (`event`), writes a timer B has a `timer.*` event trigger on, for that timer or for any (`timer_event`), or calls `automation.*` on B (`calls`). Members are found breadth-first from the root, an automation's links in entity id order, never through `exclude` (the root is never excluded); past `cap` the rest is `left_out`, the farthest last. A member's reasons are the links into it from the other members, in member order: `{"kind", "entity_id" | "event_type", "written_by"}` (a `timer_event` has both); the root has none.
+    A links to B when A writes an entity B reads (`reads`), fires an event type B has an event trigger on whose `event_data` it can match (`event`), writes a timer B has a `timer.*` event trigger on, for that timer or for any (`timer_event`), or calls `automation.*` on B (`calls`). Members are found breadth-first from the root and the `include`d automations (added by hand, in the given order, right after the root; one that is not in `nodes` or is in `exclude` is ignored), an automation's links in entity id order, never through `exclude` (the root is never excluded, and `exclude` beats `include`). With `upstream`, the root's ancestors follow (the automations with a link into the root, and theirs in turn, nearest first, never through `exclude` or a downstream member); `upstream_count` is how many there are, with `upstream` or not. Past `cap` the rest is `left_out`, upstream members first. `roles` says why each member is in: `root`, `added`, `downstream` or `upstream`. A member's reasons are the links into it from the other members that are not upstream, in member order: `{"kind", "entity_id" | "event_type", "written_by"}` (a `timer_event` has both); the root has none, an added one starts with `{"kind": "added"}`, and an upstream member's are its links out into members, each with `"read_by"`: the member it feeds.
     """
     readers: dict[str, list[str]] = {}
     listeners: dict[str, list[tuple[str, dict[str, Any]]]] = {}
@@ -167,49 +183,89 @@ def build_chain(
         found += [(target, {"kind": "calls", "entity_id": target, "written_by": source}) for target in sorted(writes.automations) if target in nodes]
         return [(target, reason) for target, reason in found if target != source]
 
+    out = {source: links(source) for source in nodes}
     # Excluded automations count as already seen, so the search never enters them; the root is in the chain whatever `exclude` says.
-    seen = {root, *exclude}
-    order = [root]
-    out: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-    queue = deque([root])
+    added = [entity_id for entity_id in dict.fromkeys(include) if entity_id != root and entity_id not in exclude and entity_id in nodes]
+    seen = {root, *exclude, *added}
+    order = [root, *added]
+    queue = deque(order)
     while queue:
         source = queue.popleft()
-        out[source] = links(source)
         for target in sorted({target for target, _ in out[source]} - seen):
             seen.add(target)
             order.append(target)
             queue.append(target)
+    downstream = len(order)
+    # The root's ancestors over the reversed links, nearest first; a downstream member is not one (a loop through the root is downstream).
+    incoming: dict[str, list[str]] = {}
+    for source, found in out.items():
+        for target in {target for target, _ in found}:
+            incoming.setdefault(target, []).append(source)
+    ancestors: list[str] = []
+    queue = deque([root])
+    while queue:
+        for source in sorted(incoming.get(queue.popleft(), ())):
+            if source not in seen:
+                seen.add(source)
+                ancestors.append(source)
+                queue.append(source)
+    if upstream:
+        order += ancestors
     members, left_out = order[:cap], order[cap:]
-    reasons: dict[str, list[dict[str, Any]]] = {member: [] for member in members}
+    kept = set(members)
+    roles = {member: "downstream" for member in members[:downstream]} | {member: "upstream" for member in members[downstream:]}
+    roles[root] = "root"
+    roles |= {member: "added" for member in added if member in roles}
+    reasons: dict[str, list[dict[str, Any]]] = {member: [{"kind": "added"}] if roles[member] == "added" else [] for member in members}
     for source in members:
         for target, reason in out[source]:
-            if target in reasons and target != root and reason not in reasons[target]:
+            if roles[source] == "upstream":
+                feeds = {**reason, "read_by": target}
+                if target in kept and feeds not in reasons[source]:
+                    reasons[source].append(feeds)
+            elif target in reasons and target != root and roles[target] != "upstream" and reason not in reasons[target]:
                 reasons[target].append(reason)
-    return members, reasons, left_out
+    return ChainResult(members, reasons, left_out, roles, len(ancestors))
 
 
 def build_chains(
-    root: str, graphs: Sequence[Mapping[str, Node]], exclude: Collection[str], cap: int = MAX_AUTOMATIONS
-) -> tuple[list[str], dict[str, list[dict[str, Any]]], list[str]]:
-    """The chain from `root` over several graphs of the same automations, as `build_chain` gives it for one: `(members, reasons, left_out)`.
+    root: str,
+    graphs: Sequence[Mapping[str, Node]],
+    exclude: Collection[str],
+    cap: int = MAX_AUTOMATIONS,
+    *,
+    include: Collection[str] = (),
+    upstream: bool = False,
+) -> ChainResult:
+    """The chain from `root` over several graphs of the same automations, as `build_chain` gives it for one.
 
-    Ruling R22: `async_get_chain` passes the graph of the edited configs and that of the live ones, so an edit that cuts a link (A no longer writes what B reads) keeps B in the chain: both replays run it, and its runs show as lost. Members are those of the first graph's chain, then those only a later graph's chain reaches, each graph's in its own order; past `cap` the rest is `left_out`. A member's reasons are the links into it from the other members in any graph, the first graph's first. A graph without the root is skipped.
+    Ruling R22: `async_get_chain` passes the graph of the edited configs and that of the live ones, so an edit that cuts a link (A no longer writes what B reads) keeps B in the chain: both replays run it, and its runs show as lost; the same holds for upstream members. Members are those of the first graph's chain, then those only a later graph's chain reaches, each graph's in its own order, with the upstream ones after the rest; past `cap` the rest is `left_out`. A member's reasons are the links into it (out of it, for an upstream member) from the other members in any graph, the first graph's first. A member's role is that of the first graph that has it, and `upstream_count` that of the first graph that has the root. A graph without the root is skipped.
     """
     order: list[str] = []
     found: list[dict[str, list[dict[str, Any]]]] = []
+    roles: dict[str, str] = {}
+    upstream_count: int | None = None
     for nodes in graphs:
         if root not in nodes:
             continue
-        reached, reasons, _ = build_chain(root, nodes, exclude, cap=len(nodes))
-        order += [member for member in reached if member not in order]
-        found.append(reasons)
+        result = build_chain(root, nodes, exclude, cap=len(nodes), include=include, upstream=upstream)
+        order += [member for member in result.members if member not in order]
+        roles |= {member: role for member, role in result.roles.items() if member not in roles}
+        if upstream_count is None:
+            upstream_count = result.upstream_count
+        found.append(result.reasons)
+    order = [member for member in order if roles[member] != "upstream"] + [member for member in order if roles[member] == "upstream"]
     members, left_out = order[:cap], order[cap:]
     kept = set(members)
     out: dict[str, list[dict[str, Any]]] = {member: [] for member in members}
     for reasons in found:
         for member in members:
-            out[member] += [reason for reason in reasons.get(member, ()) if reason["written_by"] in kept and reason not in out[member]]
-    return members, out, left_out
+            out[member] += [
+                reason
+                for reason in reasons.get(member, ())
+                if reason.get("written_by", member) in kept and reason.get("read_by", member) in kept and reason not in out[member]
+            ]
+    return ChainResult(members, out, left_out, {member: roles[member] for member in members}, upstream_count or 0)
 
 
 async def async_get_chain(
@@ -273,7 +329,7 @@ async def async_get_chain(
                 for entity_id, config in live_configs.items()
             }
         )
-    members, reasons, left_out = build_chains(root, graphs, exclude, MAX_AUTOMATIONS)
+    members, reasons, left_out, *_ = build_chains(root, graphs, exclude, MAX_AUTOMATIONS)
 
     def merged(member: str, part: Callable[[Writes], frozenset[str]]) -> frozenset[str]:
         """What the member writes (`part` of its writes) in either config."""

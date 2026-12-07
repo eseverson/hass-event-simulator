@@ -116,13 +116,13 @@ def test_device_targets_do_not_link_automations():
         "automation.b": node(("light.hall",)),
     }
 
-    members, _, _ = build_chain("automation.a", nodes, ())
+    members = build_chain("automation.a", nodes, ()).members
 
     assert members == ["automation.a"]
 
 
 def test_build_chain_follows_helpers_timer_events_and_calls():
-    members, reasons, left_out = build_chain("automation.a", ABC_NODES, ())
+    members, reasons, left_out, *_ = build_chain("automation.a", ABC_NODES, ())
 
     assert members == ["automation.a", "automation.b", "automation.c"]
     assert reasons["automation.a"] == []
@@ -145,7 +145,7 @@ def test_build_chain_matches_event_data_and_follows_calls():
         "automation.e": node(),
     }
 
-    members, reasons, _ = build_chain("automation.a", nodes, ())
+    members, reasons, *_ = build_chain("automation.a", nodes, ())
 
     assert members == ["automation.a", "automation.any", "automation.e", "automation.front"]
     assert reasons["automation.front"] == [{"kind": "event", "event_type": "doorbell", "written_by": "automation.a"}]
@@ -162,14 +162,14 @@ def test_build_chain_exclude_cuts_what_only_it_reached():
         "automation.e": node(("input_boolean.e",)),
     }
 
-    members, reasons, _ = build_chain("automation.a", nodes, ["automation.b"])
+    members, reasons, *_ = build_chain("automation.a", nodes, ["automation.b"])
 
     assert members == ["automation.a", "automation.c", "automation.e"]
     assert reasons["automation.e"] == [{"kind": "reads", "entity_id": "input_boolean.e", "written_by": "automation.c"}]
 
 
 def test_build_chain_never_excludes_the_root():
-    members, _, _ = build_chain("automation.a", ABC_NODES, ["automation.a"])
+    members = build_chain("automation.a", ABC_NODES, ["automation.a"]).members
 
     assert members[0] == "automation.a"
 
@@ -183,11 +183,103 @@ def test_build_chain_cap_leaves_out_farthest_first():
         "automation.e": node(("input_boolean.e",)),
     }
 
-    members, reasons, left_out = build_chain("automation.a", nodes, (), cap=3)
+    members, reasons, left_out, *_ = build_chain("automation.a", nodes, (), cap=3)
 
     assert members == ["automation.a", "automation.b", "automation.c"]
     assert left_out == ["automation.d", "automation.e"]
     assert set(reasons) == set(members)
+
+
+# Z feeds A, A feeds root (the upstream tests' chain of two hops).
+ZAR_NODES = {
+    "automation.z": node((), writes(entities={"input_boolean.z"})),
+    "automation.a": node(("input_boolean.z",), writes(entities={"input_boolean.a"})),
+    "automation.root": node(("input_boolean.a",)),
+}
+
+
+def test_build_chain_reports_roles_and_upstream_count():
+    result = build_chain("automation.c", ABC_NODES, ())
+
+    assert result.members == ["automation.c"]
+    assert result.roles == {"automation.c": "root"}
+    assert result.upstream_count == 2
+
+
+def test_build_chain_upstream_takes_in_ancestors_transitively():
+    result = build_chain("automation.c", ABC_NODES, (), upstream=True)
+
+    assert result.members[0] == "automation.c"
+    assert set(result.members) == {"automation.c", "automation.a", "automation.b"}
+    assert result.roles["automation.a"] == result.roles["automation.b"] == "upstream"
+    assert {"kind": "reads", "entity_id": "input_boolean.evening_presence", "written_by": "automation.a", "read_by": "automation.c"} in result.reasons["automation.a"]
+
+
+def test_build_chain_upstream_two_hops():
+    result = build_chain("automation.root", ZAR_NODES, (), upstream=True)
+
+    assert result.members == ["automation.root", "automation.a", "automation.z"]
+    assert result.upstream_count == 2
+    assert result.reasons["automation.z"] == [{"kind": "reads", "entity_id": "input_boolean.z", "written_by": "automation.z", "read_by": "automation.a"}]
+
+
+def test_build_chain_upstream_respects_exclude():
+    result = build_chain("automation.root", ZAR_NODES, ("automation.a",), upstream=True)
+
+    assert result.members == ["automation.root"]
+    assert result.upstream_count == 0
+
+
+def test_build_chain_loop_member_is_downstream_not_upstream():
+    nodes = {
+        "automation.a": node(("input_boolean.r",), writes(entities={"input_boolean.a"})),
+        "automation.root": node(("input_boolean.a",), writes(entities={"input_boolean.r"})),
+    }
+
+    result = build_chain("automation.root", nodes, (), upstream=True)
+
+    assert result.roles == {"automation.root": "root", "automation.a": "downstream"}
+    assert result.upstream_count == 0
+
+
+def test_build_chain_include_adds_seed_and_follows_its_downstream():
+    result = build_chain("automation.c", ABC_NODES, (), include=("automation.a",))
+
+    assert result.members == ["automation.c", "automation.a", "automation.b"]
+    assert result.roles == {"automation.c": "root", "automation.a": "added", "automation.b": "downstream"}
+    assert result.reasons["automation.a"][0] == {"kind": "added"}
+
+
+def test_build_chain_exclude_beats_include():
+    result = build_chain("automation.c", ABC_NODES, ("automation.a",), include=("automation.a",))
+
+    assert "automation.a" not in result.members
+
+
+def test_build_chain_cap_fills_upstream_last():
+    nodes = {
+        "automation.u": node((), writes(entities={"input_boolean.u"})),
+        "automation.root": node(("input_boolean.u",), writes(entities={"input_boolean.d"})),
+        "automation.d": node(("input_boolean.d",)),
+    }
+
+    result = build_chain("automation.root", nodes, (), cap=2, upstream=True)
+
+    assert result.members == ["automation.root", "automation.d"]
+    assert result.left_out == ["automation.u"]
+
+
+def test_build_chains_upstream_count_from_first_graph():  # ruling R22
+    """The root's ancestor is only in the second graph: the count is the first graph's, and the union still takes the ancestor in."""
+    first = {"automation.root": node(("input_boolean.u",)), "automation.u": node()}
+    second = {"automation.root": node(("input_boolean.u",)), "automation.u": node((), writes(entities={"input_boolean.u"}))}
+
+    assert build_chains("automation.root", [first, second], ()).upstream_count == 0
+    result = build_chains("automation.root", [first, second], (), upstream=True)
+
+    assert result.members == ["automation.root", "automation.u"]
+    assert result.roles["automation.u"] == "upstream"
+    assert result.upstream_count == 0
 
 
 # The probe of ruling R22: A turns input_boolean.evening on, which B reads; the edit retargets A's write to input_boolean.other.
@@ -205,9 +297,9 @@ def subtractive_graphs() -> tuple[dict[str, Node], dict[str, Node]]:
 def test_build_chains_keeps_what_an_edit_no_longer_reaches():  # ruling R22
     """The edited graph alone loses B, so neither replay would run it; the union keeps B, whose runs the edit then shows as lost."""
     edited, live = subtractive_graphs()
-    assert build_chain("automation.a", edited, ())[0] == ["automation.a"]
+    assert build_chain("automation.a", edited, ()).members == ["automation.a"]
 
-    members, reasons, left_out = build_chains("automation.a", [edited, live], ())
+    members, reasons, left_out, *_ = build_chains("automation.a", [edited, live], ())
 
     assert members == ["automation.a", "automation.b"]
     assert reasons["automation.b"] == [{"kind": "reads", "entity_id": "input_boolean.evening", "written_by": "automation.a"}]
@@ -223,12 +315,12 @@ def test_build_chains_puts_the_first_graphs_members_first_and_caps_the_union(): 
     }
     live = {**edited, "automation.a": node((), writes(entities={"input_boolean.ab"}))}
 
-    assert build_chains("automation.a", [edited, live], ())[0] == ["automation.a", "automation.c", "automation.b"]
-    members, reasons, left_out = build_chains("automation.a", [edited, live], (), cap=2)
+    assert build_chains("automation.a", [edited, live], ()).members == ["automation.a", "automation.c", "automation.b"]
+    members, reasons, left_out, *_ = build_chains("automation.a", [edited, live], (), cap=2)
 
     assert (members, left_out) == (["automation.a", "automation.c"], ["automation.b"])
     assert reasons["automation.c"] == [{"kind": "reads", "entity_id": "input_boolean.ac", "written_by": "automation.a"}]
-    full = build_chains("automation.a", [edited, live], ())[1]
+    full = build_chains("automation.a", [edited, live], ()).reasons
     assert full["automation.c"] == [
         {"kind": "reads", "entity_id": "input_boolean.ac", "written_by": "automation.a"},
         {"kind": "reads", "entity_id": "input_boolean.c2", "written_by": "automation.b"},
