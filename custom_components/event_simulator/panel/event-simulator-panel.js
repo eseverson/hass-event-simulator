@@ -3777,6 +3777,8 @@ class EventSimulatorPanel extends Base {
     this._chainWanted = new Set(); // the track entities the last chain asked for
     this._liveReads = {}; // each member's reads as it is live (liveReads), kept while it is edited
     this._chainExclude = []; // members dropped from the chain
+    this._chainInclude = []; // automations added to the chain by hand
+    this._chainUpstream = readUpstreamPref(); // the Chain section's upstream checkbox: also replay what feeds the selected one
     this._chainEdits = 0; // bumped on every member edit, for the replay's fingerprint
     this._chainBaseline = false; // a scenario just loaded: its saved state is taken again once the chain's tracks are in
     this._members = new Map();
@@ -4450,7 +4452,7 @@ class EventSimulatorPanel extends Base {
     return this._entityId;
   }
 
-  /* Another automation (or none): forget the chain, its dropped members and their edits. */
+  /* Another automation (or none): forget the chain, its dropped and added members and their edits (the upstream checkbox stays). */
   _resetChain() {
     clearTimeout(this._chainTimer);
     this._chainSeq++;
@@ -4460,6 +4462,7 @@ class EventSimulatorPanel extends Base {
     this._chainWanted = new Set();
     this._liveReads = {};
     this._chainExclude = [];
+    this._chainInclude = [];
     this._chainEdits++;
     this._chainBaseline = false;
     this._members = new Map();
@@ -4498,7 +4501,7 @@ class EventSimulatorPanel extends Base {
     let chain = null;
     let error = null;
     try {
-      chain = await this._hass.callWS(on ? chainMessage(root, start, end, { configs: this._editedConfigs(), exclude: this._chainExclude }) : chainMessage(root, start, end, { configs: rootEdit }));
+      chain = await this._hass.callWS(on ? chainMessage(root, start, end, { configs: this._editedConfigs(), exclude: this._chainExclude, include: this._includedMembers(), upstream: this._chainUpstream }) : chainMessage(root, start, end, { configs: rootEdit }));
       if (!Array.isArray(chain?.automations) || !chain.automations.length) throw new Error("The answer named no automations.");
       // What each new member references (its tracks) and its live config, once per member.
       const fresh = on ? chain.automations.map((a) => a.entity_id).filter((id) => id !== root && !this._members.has(id)) : [];
@@ -4590,6 +4593,12 @@ class EventSimulatorPanel extends Base {
     const configs = Object.fromEntries([...this._memberEdits].filter(([id]) => !this._chainExclude.includes(id)).map(([id, edit]) => [id, edit.config]));
     if (this._cfgDraft && this._entityId) configs[this._entityId] = this._cfgDraft;
     return configs;
+  }
+
+  /* The automations added by hand that the chain is asked to include: those still on this instance (one a saved scenario names that is gone would fail the request with not_found). */
+  _includedMembers() {
+    const known = this._automations ? new Set(this._automations.map((a) => a.entity_id)) : null;
+    return this._chainInclude.filter((id) => !known || known.has(id));
   }
 
   /* The chain a replay runs: the one asked for (with Chain off, its root alone), else the selected automation alone. */
@@ -4732,6 +4741,39 @@ class EventSimulatorPanel extends Base {
 
   _restoreMember(entityId) {
     this._chainExclude = this._chainExclude.filter((id) => id !== entityId);
+    this._scheduleChain();
+    this._render();
+  }
+
+  /* Add an automation to the chain by hand ("Add automation"): what it sets off follows it. A dropped one is put back, since the backend lets exclude win over include. */
+  _addMember(entityId) {
+    if (!entityId || entityId === this._entityId || this._chainInclude.includes(entityId)) return;
+    this._chainExclude = this._chainExclude.filter((id) => id !== entityId);
+    this._chainInclude = [...this._chainInclude, entityId];
+    this._scheduleChain();
+    this._render();
+  }
+
+  /* Take an added automation out of the chain again, with its edit. */
+  _removeMember(entityId) {
+    if (!this._chainInclude.includes(entityId)) return;
+    this._chainInclude = this._chainInclude.filter((id) => id !== entityId);
+    if (this._memberEdits.delete(entityId)) this._chainEdits++;
+    if (this._cfgFor === entityId) {
+      this._cfgFor = null;
+      this._cfgError = null;
+      this._renderConfig();
+    }
+    this._scheduleChain();
+    this._render();
+  }
+
+  /* The upstream checkbox: remembered per browser; the chain is asked for again. */
+  _setChainUpstream(on) {
+    on = !!on;
+    if (on === this._chainUpstream) return;
+    this._chainUpstream = on;
+    writeAutoRunPref(on, globalThis.localStorage, UPSTREAM_KEY);
     this._scheduleChain();
     this._render();
   }
@@ -5893,8 +5935,8 @@ class EventSimulatorPanel extends Base {
       suggestOptions: this._mode === "suggest" ? suggestOptions(this._tolerance) : null,
       helpers: this._replayHelpers,
       lanes: this._lanes,
-      // The chain (#53): who was dropped from it, and the other members' edits; none with Chain off, which replays the automation alone.
-      chain: this._chainOn ? { excluded: this._chainExclude, configs: Object.fromEntries([...this._memberEdits].map(([id, edit]) => [id, edit.config])) } : null,
+      // The chain (#53): who was dropped from it, who was added by hand, the upstream checkbox, and the other members' edits; none with Chain off, which replays the automation alone.
+      chain: this._chainOn ? { excluded: this._chainExclude, included: this._chainInclude, upstream: this._chainUpstream, configs: Object.fromEntries([...this._memberEdits].map(([id, edit]) => [id, edit.config])) } : null,
     });
   }
 
@@ -5912,7 +5954,7 @@ class EventSimulatorPanel extends Base {
   }
 
   _prints() {
-    const parts = [this._entityId, this._automation, this._window.start, this._window.end, this._labels, this._mode, this._tolerance, this._replayHelpers, this._chainOn, this._chain, this._chainEdits, this._chainExclude, ...this._tracks.flatMap((t) => [t.entity_id, t.initial, t.events, t.shift]), ...this._lanes.flatMap((l) => [l.id, l.events])];
+    const parts = [this._entityId, this._automation, this._window.start, this._window.end, this._labels, this._mode, this._tolerance, this._replayHelpers, this._chainOn, this._chain, this._chainEdits, this._chainExclude, this._chainInclude, this._chainUpstream, ...this._tracks.flatMap((t) => [t.entity_id, t.initial, t.events, t.shift]), ...this._lanes.flatMap((l) => [l.id, l.events])];
     const c = this._printCache;
     if (!c || c.parts.length !== parts.length || c.parts.some((x, i) => x !== parts[i]) || c.config !== this._runConfig()) {
       const payload = this._payload();
@@ -6071,6 +6113,9 @@ class EventSimulatorPanel extends Base {
       writeAutoRunPref(true, globalThis.localStorage, CHAIN_MODE_KEY);
     }
     this._chainExclude = savedChain.excluded.filter((id) => id !== entityId);
+    // Its added automations and upstream checkbox; the checkbox is the scenario's, not remembered as the browser's.
+    this._chainInclude = savedChain.included.filter((id) => id !== entityId);
+    if (isObject(record.chain)) this._chainUpstream = savedChain.upstream;
     this._memberEdits = new Map(Object.entries(savedChain.configs).filter(([id]) => id !== entityId).map(([id, config]) => [id, { config, text: null }]));
     this._chainEdits++;
     // Saved from Suggest mode (it has options) or not; labels load either way.
@@ -6375,7 +6420,8 @@ class EventSimulatorPanel extends Base {
   }
 
   /* The chain under the automation picker (#53): each member with why it is in, Edit (into the
-   * config editor) and Drop, then the dropped ones with Add back. */
+   * config editor) and Drop (Remove for one added by hand), then the dropped ones with Add back,
+   * the upstream checkbox and the Add automation picker. */
   _chainHtml() {
     if (!this._chainRoot()) return "";
     if (!this._chainOn) {
@@ -6405,14 +6451,19 @@ class EventSimulatorPanel extends Base {
         const edited = root ? this._cfgDraft !== null : this._memberEdits.has(a.entity_id);
         const reasons = root ? `<li>the automation you picked</li>` : a.reasons.map((r) => `<li>${esc(reasonText(r, chain))}</li>`).join("");
         const editTitle = editing ? "In the config editor below" : locked ? "Fix or revert the config in the editor first" : "Open it in the config editor below";
+        const role = a.role === "added" || a.role === "upstream" ? a.role : null;
+        const drop = a.role === "added"
+          ? `<button data-action="chain-remove" data-entity="${esc(a.entity_id)}" title="Take it out of the chain again">Remove</button>`
+          : `<button data-action="chain-drop" data-entity="${esc(a.entity_id)}" title="Replay without it: what it changed then replays as recorded">Drop</button>`;
         return `<li class="member${editing ? " editing" : ""}">
             <div class="m-head">
               <strong>${esc(a.alias || a.entity_id)}</strong>
               <span class="mono small muted">${esc(a.entity_id)}</span>
+              ${role ? `<span class="chip role">${role}</span>` : ""}
               ${edited ? `<span class="chip edited">edited</span>` : ""}
               <span class="m-actions">
                 <button data-action="chain-edit" data-entity="${esc(a.entity_id)}" ${editing || locked ? "disabled" : ""} title="${esc(editTitle)}">${editing ? "Editing" : "Edit"}</button>
-                ${root ? "" : `<button data-action="chain-drop" data-entity="${esc(a.entity_id)}" title="Replay without it: what it changed then replays as recorded">Drop</button>`}
+                ${root ? "" : drop}
               </span>
             </div>
             <ul class="m-reasons small muted">${reasons}</ul>
@@ -6425,12 +6476,18 @@ class EventSimulatorPanel extends Base {
           .map((id) => `${esc(this._aliasOf(id))} <button class="link" data-action="chain-restore" data-entity="${esc(id)}" title="Put it back in the chain">Add back</button>`)
           .join(" · ")}</div>`
       : "";
+    const upCount = Number(chain.upstream_count) || 0;
+    const upstream = `<label class="chain-upstream" title="Also replay the automations that set this one off, and the ones that set those off"><input type="checkbox" id="chain-upstream" ${this._chainUpstream ? "checked" : ""}${!upCount && !this._chainUpstream ? " disabled" : ""}> Include automations that feed this one (${upCount})</label>`;
+    const add = `<select id="chain-add"><option value="">Add automation…</option>${addOptions(this._automations, chain, this._chainExclude)
+      .map((o) => `<option value="${esc(o.entity_id)}">${esc(o.alias)}</option>`)
+      .join("")}</select>`;
     return `<details class="chain" data-key="chain" ${this._openAttr("chain", true)}>
         <summary><span class="label">Chain</span> <span class="small">${esc(summary)}</span> ${spinner}</summary>
         ${this._chainError ? `<div class="err small chain-error">${esc(this._chainError)}</div>` : ""}
         <ol class="chain-list">${items}</ol>
         ${simulated}
         ${dropped}
+        <div class="chain-controls small">${upstream}${add}</div>
       </details>`;
   }
 
@@ -8878,6 +8935,7 @@ class EventSimulatorPanel extends Base {
     else if (action === "cfg-revert") this._revertConfig();
     else if (action === "chain-edit") this._editMember(el.dataset.entity);
     else if (action === "chain-drop") this._dropMember(el.dataset.entity);
+    else if (action === "chain-remove") this._removeMember(el.dataset.entity);
     else if (action === "chain-restore") this._restoreMember(el.dataset.entity);
     else if (action === "sc-save") this._onSave(false);
     else if (action === "sc-save-as") this._onSave(true);
@@ -8923,6 +8981,12 @@ class EventSimulatorPanel extends Base {
     if (id === "automation") this._selectAutomation(ev.target.value);
     else if (id === "auto-run") this._setAutoRun(ev.target.checked);
     else if (id === "chain-mode") this._setChainOn(ev.target.checked);
+    else if (id === "chain-upstream") this._setChainUpstream(ev.target.checked);
+    else if (id === "chain-add") {
+      const picked = ev.target.value;
+      ev.target.value = "";
+      this._addMember(picked);
+    }
     else if (id === "cfg-member-pick") this._pickMember(ev.target.value);
     else if (id === "ln-kind" && this._laneSel) this._keepLaneDraft();
     else if (id === "auto-suggest") this._setAutoSuggest(ev.target.checked);
@@ -9368,6 +9432,10 @@ class EventSimulatorPanel extends Base {
       .m-actions button { padding: 2px 10px; font-size: 0.85em; }
       .m-reasons { margin: 2px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
       .chain-sim, .chain-dropped { margin-top: 6px; overflow-wrap: anywhere; }
+      .chain-controls { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+      .chain-upstream { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+      .chain-controls select { max-width: 100%; }
+      .chip.role { background: var(--secondary-background-color); color: var(--secondary-text-color); box-shadow: inset 0 0 0 1px var(--divider-color); }
       .cfg-member { margin: -6px 0 10px; }
       .chip.sim { background: rgba(var(--rgb-primary-color, 3, 169, 244), .15); color: var(--primary-color); }
       .chip.stale-chip { background: rgba(255,152,0,.2); color: var(--warning-color, #ff9800); }

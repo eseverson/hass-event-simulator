@@ -301,3 +301,164 @@ test("picking a member in the editor's picker leaves the picker where it was on 
   assert.equal(intoView, 1);
   dispose(p);
 });
+
+// ---- adding automations and the upstream checkbox (#53) --------------------------
+
+/* chainPanel with the automation list, and a backend that answers every chain request with A and B (plus `extra`), recording them in `asked`. */
+function addPanel({ upstreamCount = 2, extra = [] } = {}) {
+  const p = chainPanel();
+  p._cfgFor = null;
+  p._automations = ["a", "b", "c", "x", "y"].map((k) => ({ entity_id: `automation.${k}`, alias: k.toUpperCase() }));
+  p.asked = [];
+  p._scheduleChain = () => {
+    p.counts.scheduleChain++;
+    p._chainSeq++;
+    return p._fetchChain(p._chainSeq);
+  };
+  const answer = () => ({
+    automations: [
+      { entity_id: "automation.a", alias: "A", config: CFG_A, edited: false, reasons: [], reads: [], role: "root" },
+      { entity_id: "automation.b", alias: "B", config: CFG_B, edited: false, reasons: [{ kind: "reads", entity_id: "timer.hall", written_by: "automation.a" }], reads: [], role: "downstream" },
+      ...extra,
+    ],
+    upstream_count: upstreamCount,
+    simulated: [],
+    live_runs: {},
+  });
+  p._hass = {
+    ...p._hass,
+    callWS: async (msg) => (msg.type === "event_simulator/chain" ? (p.asked.push(msg), answer()) : { config: {}, referenced_entities: [] }),
+  };
+  p._syncChainTracks = () => {};
+  p._markStale = () => {};
+  return p;
+}
+
+const withStorage = async (fn) => {
+  const map = new Map();
+  globalThis.localStorage = { getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, String(v)) };
+  try {
+    return await fn(map);
+  } finally {
+    delete globalThis.localStorage;
+  }
+};
+
+test("the chain request carries include and upstream after Add and the checkbox, and neither while both are unused", async () => {
+  await withStorage(async (map) => {
+    const p = addPanel();
+    await p._scheduleChain();
+    assert.equal("include" in p.asked.at(-1), false);
+    assert.equal("upstream" in p.asked.at(-1), false);
+    const select = { id: "chain-add", value: "automation.x" };
+    p._onChange({ target: select });
+    await Promise.resolve();
+    assert.deepEqual(p.asked.at(-1).include, ["automation.x"]);
+    assert.equal(select.value, "", "the picker goes back to its prompt");
+    p._onChange({ target: { id: "chain-upstream", checked: true } });
+    await Promise.resolve();
+    assert.equal(p.asked.at(-1).upstream, true);
+    assert.deepEqual(p.asked.at(-1).include, ["automation.x"]);
+    assert.equal(map.get(panelModule.UPSTREAM_KEY), "on", "the checkbox is remembered");
+    assert.deepEqual(p._payload("x").chain, { excluded: [], included: ["automation.x"], upstream: true });
+    dispose(p);
+  });
+});
+
+test("adding a dropped automation takes it off the exclude list in the next request", async () => {
+  const p = addPanel();
+  p._chainExclude = ["automation.c"];
+  p._addMember("automation.c");
+  await Promise.resolve();
+  assert.deepEqual(p._chainExclude, []);
+  assert.equal("exclude" in p.asked.at(-1), false);
+  assert.deepEqual(p.asked.at(-1).include, ["automation.c"]);
+  dispose(p);
+});
+
+test("Remove on an added member takes it out of include and forgets its edit", async () => {
+  const added = { entity_id: "automation.x", alias: "X", config: {}, edited: false, reasons: [{ kind: "added" }], reads: [], role: "added" };
+  const p = addPanel({ extra: [added] });
+  p._chainInclude = ["automation.x", "automation.y"];
+  p._memberEdits.set("automation.x", { config: { alias: "X edited" }, text: "" });
+  await p._scheduleChain();
+  const html = p._chainHtml();
+  assert.match(html, /data-action="chain-remove" data-entity="automation\.x"/);
+  assert.doesNotMatch(html, /data-action="chain-drop" data-entity="automation\.x"/, "an added member has Remove instead of Drop");
+  assert.match(html, /<span class="chip role">added<\/span>/);
+  assert.match(html, /added by you/);
+  p._onClick({ target: { closest: () => ({ dataset: { action: "chain-remove", entity: "automation.x" } }) } });
+  await Promise.resolve();
+  assert.deepEqual(p.asked.at(-1).include, ["automation.y"]);
+  assert.equal(p._memberEdits.has("automation.x"), false);
+  dispose(p);
+});
+
+test("selecting another automation forgets the added ones but keeps the checkbox", async () => {
+  const p = addPanel();
+  p._chainInclude = ["automation.x"];
+  p._chainUpstream = true;
+  p._resetChain();
+  assert.deepEqual(p._chainInclude, []);
+  assert.equal(p._chainUpstream, true);
+  dispose(p);
+});
+
+test("the checkbox's label counts what it would add, and it is disabled at none while off", async () => {
+  const p = addPanel({ upstreamCount: 3 });
+  await p._scheduleChain();
+  let html = p._chainHtml();
+  assert.match(html, /<label class="chain-upstream"[^>]*><input type="checkbox" id="chain-upstream" > Include automations that feed this one \(3\)<\/label>/);
+  assert.match(html, /<select id="chain-add"><option value="">Add automation…<\/option><option value="automation\.c">C<\/option><option value="automation\.x">X<\/option><option value="automation\.y">Y<\/option><\/select>/);
+  const none = addPanel({ upstreamCount: 0 });
+  await none._scheduleChain();
+  html = none._chainHtml();
+  assert.match(html, /id="chain-upstream" [^>]*disabled/);
+  none._chainUpstream = true;
+  assert.doesNotMatch(none._chainHtml(), /id="chain-upstream" [^>]*disabled/, "on, it can always be turned off");
+  dispose(p);
+  dispose(none);
+});
+
+test("an upstream member shows why it feeds the chain, with a chip", async () => {
+  const up = { entity_id: "automation.y", alias: "Y", config: {}, edited: false, reasons: [{ kind: "reads", entity_id: "input_boolean.p", written_by: "automation.y", read_by: "automation.a" }], reads: [], role: "upstream" };
+  const p = addPanel({ extra: [up] });
+  p._chainUpstream = true;
+  await p._scheduleChain();
+  const html = p._chainHtml();
+  assert.match(html, /<span class="chip role">upstream<\/span>/);
+  assert.match(html, /feeds A: writes input_boolean\.p/);
+  assert.match(html, /data-action="chain-drop" data-entity="automation\.y"/, "an upstream member can be dropped");
+  dispose(p);
+});
+
+test("a saved scenario's added automations and checkbox apply to the next chain request", async () => {
+  await withStorage(async (map) => {
+    const record = { scenario_id: "s1", name: "S", automation_entity_id: "automation.a", automation: CFG_A, start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z", entity_ids: [], initial_states: {}, events: [], chain: { excluded: [], included: ["automation.a", "automation.x"], upstream: true } };
+    const p = addPanel();
+    p._chainUpstream = false;
+    const callWS = p._hass.callWS;
+    p._hass = { ...p._hass, callWS: async (msg) => (msg.type === "event_simulator/scenarios/get" ? record : callWS(msg)) };
+    p._fetchHistory = async () => new Map();
+    await p._loadScenario("s1", true);
+    assert.deepEqual(p._chainInclude, ["automation.x"], "never the root");
+    assert.equal(p._chainUpstream, true);
+    assert.equal(map.has(panelModule.UPSTREAM_KEY), false, "the scenario's value is not remembered as the browser's");
+    p._automation = { config: CFG_A, referenced_entities: [] };
+    p._mode = "replay";
+    await p._scheduleChain();
+    assert.deepEqual(p.asked.at(-1).include, ["automation.x"]);
+    assert.equal(p.asked.at(-1).upstream, true);
+    dispose(p);
+  });
+});
+
+test("with Chain off neither control is drawn", async () => {
+  const p = addPanel();
+  await p._scheduleChain();
+  assert.match(p._chainHtml(), /id="chain-add"/);
+  p._chainOn = false;
+  const html = p._chainHtml();
+  assert.doesNotMatch(html, /chain-add|chain-upstream/);
+  dispose(p);
+});
