@@ -9,6 +9,7 @@ import {
   busEventsMessage,
   calendarTriggerEntities,
   chainMessage,
+  chainReplayKey,
   chainTrackIds,
   chainTriggerConfig,
   deviceTriggerKey,
@@ -389,4 +390,20 @@ test("lane events go out without their origin, saved or replayed (the store take
   assert.ok(noOrigin(buildChainScenario({ chain, configs: {}, start: START, end: END, tracks: tracks(), busEvents: recorded }).bus_events), "and without lanes");
   assert.ok(noOrigin(buildScenario({ automation: CFG_B, start: START, end: END, tracks: [], busEvents: recorded }).bus_events));
   assert.equal(lanes[0].events[0].origin.kind, "none", "the lanes keep theirs");
+});
+
+test("chainTriggerConfig takes equal configs once: an unedited member's live and replayed config are one", () => {
+  assert.equal(chainTriggerConfig([CFG_A, { ...CFG_A }]), CFG_A);
+  const union = chainTriggerConfig([CFG_A, CFG_B, { ...CFG_B }]);
+  assert.equal(union.triggers.length, 2);
+});
+
+test("chainReplayKey changes with the members or the simulated helpers, not with reasons, reads or edits", () => {
+  const key = chainReplayKey(chain);
+  const edited = { ...chain, automations: chain.automations.map((a, i) => (i === 1 ? { ...a, config: CFG_B_EDITED, edited: true, reasons: [], reads: [] } : a)), driven: [{ entity_id: "light.hall" }], live_runs: { "automation.a": ["x"] }, warnings: [{ code: "w" }] };
+  assert.equal(chainReplayKey(edited), key);
+  assert.notEqual(chainReplayKey({ ...chain, automations: chain.automations.slice(0, 2) }), key);
+  assert.notEqual(chainReplayKey({ ...chain, simulated: chain.simulated.slice(1) }), key);
+  assert.notEqual(chainReplayKey({ ...chain, simulated: [{ ...chain.simulated[0], config: { duration: "0:15:00" } }, chain.simulated[1]] }), key);
+  assert.equal(chainReplayKey(null), chainReplayKey({ automations: [], simulated: [] }));
 });

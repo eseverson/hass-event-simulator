@@ -6,6 +6,7 @@ import {
   AUTO_RUN_DELAY,
   LARGE_SCENARIO_BYTES,
   MAX_AUTO_RUN_DELAY,
+  ReplayPair,
   ReplayScheduler,
   SLOW_RUN_MS,
   autoRunDelay,
@@ -352,4 +353,138 @@ test("reset with auto off only marks the inputs changed", () => {
   assert.deepEqual(h.started.map((s) => s.seq), [1]);
   assert.equal(h.scheduler.dirty, true);
   assert.equal(h.scheduler.running, false);
+});
+
+// ---- two replays of a chain (#53): baseline with the live configs, after with the edits ----
+
+/* A ReplayPair on a fake clock: `started` and `cancelled` record {role, seq}. */
+function pairHarness({ enabled = true, ready = true } = {}) {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  const started = [];
+  const cancelled = [];
+  const pair = new ReplayPair({
+    enabled,
+    now: () => now,
+    setTimer: (fn, ms) => {
+      const id = nextId++;
+      timers.set(id, { fn, at: now + ms });
+      return id;
+    },
+    clearTimer: (id) => timers.delete(id),
+    start: (role, seq, opts) => {
+      started.push({ role, seq, ...opts });
+      return { size: 1000 };
+    },
+    cancel: (role, seq) => cancelled.push({ role, seq }),
+  });
+  pair.setReady(ready);
+  const advance = (ms) => {
+    const until = now + ms;
+    for (;;) {
+      const due = [...timers.entries()].filter(([, t]) => t.at <= until).sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      timers.delete(due[0]);
+      now = due[1].at;
+      due[1].fn();
+    }
+    now = until;
+  };
+  const roles = () => started.map((s) => s.role);
+  return { pair, started, cancelled, advance, roles };
+}
+
+test("each replay of the pair starts under its own role", () => {
+  const h = pairHarness();
+  h.pair.setEdited(true);
+  h.pair.change();
+  h.advance(AUTO_RUN_DELAY);
+  assert.deepEqual(h.roles().sort(), ["after", "baseline"]);
+  assert.equal(h.pair.running, true);
+});
+
+test("an after edit does not cancel the in-flight baseline", () => {
+  const h = pairHarness();
+  h.pair.setEdited(true);
+  h.pair.change();
+  h.advance(AUTO_RUN_DELAY);
+  const baseline = h.started.find((s) => s.role === "baseline");
+  h.pair.change("config");
+  h.advance(AUTO_RUN_DELAY);
+  assert.deepEqual(h.cancelled.map((c) => c.role), ["after"], "only the after replay is replaced");
+  assert.deepEqual(h.roles(), ["baseline", "after", "after"]);
+  assert.equal(h.pair.baseline.running, true);
+  assert.equal(h.pair.finish("baseline", baseline.seq), true, "the baseline answer still counts");
+});
+
+test("without an edit only the baseline replays, and a config change replays nothing", () => {
+  const h = pairHarness();
+  h.pair.change();
+  h.advance(AUTO_RUN_DELAY);
+  assert.deepEqual(h.roles(), ["baseline"]);
+  h.pair.change("config");
+  h.advance(10 * AUTO_RUN_DELAY);
+  assert.deepEqual(h.roles(), ["baseline"]);
+  h.pair.runNow();
+  assert.deepEqual(h.roles(), ["baseline", "baseline"]);
+});
+
+test("the first edit replays after alone; the baseline result still stands", () => {
+  const h = pairHarness();
+  h.pair.change();
+  h.advance(AUTO_RUN_DELAY);
+  assert.equal(h.pair.finish("baseline", 1), true);
+  h.pair.setEdited(true);
+  h.pair.change("config");
+  h.advance(AUTO_RUN_DELAY);
+  assert.deepEqual(h.roles(), ["baseline", "after"]);
+  assert.deepEqual(h.cancelled, []);
+});
+
+test("a timeline change replays both while a member is edited", () => {
+  const h = pairHarness();
+  h.pair.setEdited(true);
+  h.pair.change();
+  h.advance(AUTO_RUN_DELAY);
+  h.pair.change();
+  h.advance(AUTO_RUN_DELAY);
+  assert.deepEqual(h.roles(), ["baseline", "after", "baseline", "after"]);
+  assert.deepEqual(h.cancelled.map((c) => c.role).sort(), ["after", "baseline"]);
+});
+
+test("losing the last edit drops the after replay in flight and anything pending", () => {
+  const h = pairHarness();
+  h.pair.setEdited(true);
+  h.pair.change();
+  h.advance(AUTO_RUN_DELAY);
+  const after = h.started.find((s) => s.role === "after");
+  h.pair.change();
+  h.pair.setEdited(false);
+  assert.deepEqual(h.cancelled, [{ role: "after", seq: after.seq }]);
+  assert.equal(h.pair.finish("after", after.seq), false);
+  h.advance(10 * AUTO_RUN_DELAY);
+  assert.deepEqual(h.roles(), ["baseline", "after", "baseline"], "the pending timeline change replays only the baseline");
+});
+
+test("run now replays both while edited; reset answers afresh without an after replay unless edited", () => {
+  const h = pairHarness({ enabled: false });
+  h.pair.setEdited(true);
+  h.pair.runNow();
+  assert.deepEqual(h.roles(), ["baseline", "after"]);
+  assert.ok(h.started.every((s) => s.forced));
+  const u = pairHarness();
+  u.pair.reset();
+  u.advance(AUTO_RUN_DELAY);
+  assert.deepEqual(u.roles(), ["baseline"]);
+  u.pair.setEdited(true);
+  u.pair.reset();
+  u.advance(AUTO_RUN_DELAY);
+  assert.deepEqual(u.roles(), ["baseline", "baseline", "after"]);
+});
+
+test("the subscribe request names its role", () => {
+  const scenario = { start: "a", end: "b", automations: [{}], events: [] };
+  assert.equal(simulateSubscribeMessage(scenario, "after").role, "after");
+  assert.equal("role" in simulateSubscribeMessage(scenario), false);
 });

@@ -942,14 +942,25 @@ export function refusedMembers(raw, chain) {
 
 /* One config whose triggers (and actions, where `wait_for_trigger` may hold device triggers)
  * are those of every config given, for what the panel reads off triggers: the lanes, the bus
- * event types and the calendars a replay needs. One config is itself; none is null. */
+ * event types and the calendars a replay needs. Equal configs count once (a member's live and
+ * replayed config, unedited); one config is itself; none is null. */
 export function chainTriggerConfig(configs) {
-  const list = asList(configs).filter(isObject);
+  const seen = new Set();
+  const list = asList(configs).filter((c) => isObject(c) && !seen.has(stableStringify(c)) && seen.add(stableStringify(c)));
   if (list.length <= 1) return list[0] ?? null;
   return {
     triggers: list.flatMap((c) => asList(c.triggers ?? c.trigger)),
     actions: list.map((c) => c.actions ?? c.action ?? []),
   };
+}
+
+/* What of a chain a replay depends on besides the configs: its members in order and the helpers
+ * it simulates. A chain asked for again after an edit with the same key replays as before. */
+export function chainReplayKey(chain) {
+  return stableStringify({
+    members: (chain?.automations || []).map((a) => a.entity_id),
+    simulated: (chain?.simulated || []).map(({ entity_id, domain, config }) => ({ entity_id, domain, config })),
+  });
 }
 
 // ---- comparing two replays of a chain ------------------------------------------
@@ -1097,6 +1108,87 @@ export function staleEntities(driven, before, after, reads) {
   const read = new Set(reads || []);
   const callsFor = (result, id) => result.calls.filter((c) => callEntityIds(c).includes(id)).map((c) => `${c.t}|${callSignature(c)}`);
   return [...driven].filter((id) => read.has(id) && stableJson(callsFor(before, id)) !== stableJson(callsFor(after, id)));
+}
+
+/* A result whose runs and calls name their member (`automation`). A plain replay (a chain of one
+ * with nothing simulated, sent as one `automation`) names none, so its get the root's 0; a
+ * chain's are left as they are (a kept input's call belongs to no member). */
+export function memberIndexed(result, chain) {
+  const plain = (chain?.automations || []).length === 1 && !(chain.simulated || []).length;
+  if (!result || !plain) return result;
+  const own = (x) => (x.automation == null ? { ...x, automation: 0 } : x);
+  return { ...result, runs: result.runs.map(own), calls: result.calls.map(own) };
+}
+
+/* The Runs rows: one per member (`members`, {entity_id, alias}) in chain order, with its runs and
+ * calls in `before` (the baseline) and, given an after replay, in `after` and the pairs
+ * diffReplays makes of them: [{index, entity_id, alias, before: {runs, calls}, after: {runs,
+ * calls} | null, pairs: [{before, after, change}] | null}]. */
+export function resultRows(members, before, after = null) {
+  const part = (result, i) => result && { runs: result.runs.filter((r) => r.automation === i), calls: result.calls.filter((c) => c.automation === i) };
+  const diff = before && after ? diffReplays(before, after).byAutomation : null;
+  return asList(members).map((m, i) => ({ index: i, entity_id: m.entity_id, alias: m.alias || m.entity_id, before: part(before, i), after: part(after, i), pairs: diff ? (diff[i] ?? []) : null }));
+}
+
+/* What changed among a row's pairs, in words: "2 lost, 1 added, ...", or "no change". */
+export function changeSummary(pairs) {
+  const n = { lost: 0, added: 0, outcome: 0, calls: 0 };
+  for (const p of pairs || []) if (p.change in n) n[p.change]++;
+  const parts = [n.lost && `${n.lost} lost`, n.added && `${n.added} added`, n.outcome && `${n.outcome} with another outcome`, n.calls && `${n.calls} with other service calls`];
+  return parts.filter(Boolean).join(", ") || "no change";
+}
+
+/* The pair a run of `side` ("before" or "after") is in, or null. */
+export function pairOf(pairs, side, run) {
+  return (pairs || []).find((p) => p[side] && p[side].index === run?.index) ?? null;
+}
+
+/* The accuracy line: the baseline checked against what happened live, or null when the chain
+ * says nothing of that (a lone chain: a suggestion, a chain that could not be asked for).
+ * `members` ({entity_id, alias}) and `liveRuns` are the chain's; `helpers` the simulated ones with
+ * a track ([{entity_id, recorded}]), each compared with the baseline's states of it, where a
+ * difference shorter than `toleranceMs` is timing. {ok, matched, live, text, missing: [{entity_id,
+ * alias, at}], extra: [...], helpers: [{entity_id, spans}]} */
+export function accuracyView({ members, liveRuns, baseline, helpers = [], start, end, toleranceMs = ACCURACY_TOLERANCE_MS }) {
+  const list = asList(members);
+  if (!baseline || !list.length || !isObject(liveRuns) || !list.every((m) => Array.isArray(liveRuns[m.entity_id]))) return null;
+  const aliasOf = (id) => list.find((m) => m.entity_id === id)?.alias || id;
+  const check = accuracyCheck(liveRuns, baseline, list.map((m) => m.entity_id), toleranceMs);
+  const named = (items) => items.map((x) => ({ ...x, alias: aliasOf(x.entity_id) }));
+  const judged = asList(helpers).filter((h) => Array.isArray(baseline.helperStates?.[h.entity_id]));
+  const diverged = judged
+    .map((h) => ({ entity_id: h.entity_id, spans: helperDivergence(h.recorded, baseline.helperStates[h.entity_id], start, end).filter((s) => s.to - s.from > toleranceMs) }))
+    .filter((h) => h.spans.length);
+  const runs = (n) => `${n} run${n === 1 ? "" : "s"}`;
+  let live = 0;
+  const parts = [];
+  list.forEach((m, i) => {
+    const fired = liveRuns[m.entity_id].map(parseTime).filter(Number.isFinite).length;
+    const replayed = baseline.runs.filter((r) => r.automation === i && STARTED_OUTCOMES.has(r.outcomeLabel)).length;
+    const off = check.missing.filter((x) => x.entity_id === m.entity_id).length;
+    live += fired;
+    if (fired !== replayed) parts.push(`${aliasOf(m.entity_id)} fired ${fired}× live, ${replayed}× in the replay`);
+    else if (off) parts.push(`${aliasOf(m.entity_id)} fired at other times (${off} of ${runs(fired)})`);
+  });
+  if (diverged.length === 1) parts.push(`${diverged[0].entity_id} differs from its recorded history`);
+  else if (diverged.length) parts.push(`${diverged.length} simulated helpers differ from their recorded history`);
+  const ok = !check.missing.length && !check.extra.length && !diverged.length;
+  let text;
+  if (!ok) text = `Baseline differs from what happened: ${parts.join("; ")}.`;
+  else {
+    const n = judged.length;
+    const followed = n ? `, and ${n === 1 ? "the simulated helper follows its" : `the ${n} simulated helpers follow their`} recorded history` : "";
+    text = `Baseline matches what happened: ${check.matched} of ${runs(live)}${followed}.`;
+  }
+  return { ok, matched: check.matched, live, text, missing: named(check.missing), extra: named(check.extra), helpers: diverged };
+}
+
+/* The tracks to mark stale, as a Set: the chain's driven entities a member reads whose targeted
+ * calls differ between the two replays (staleEntities); none without an after replay. */
+export function chainStale(chain, before, after) {
+  if (!chain || !before || !after) return new Set();
+  const reads = (chain.automations || []).flatMap((a) => a.reads || []);
+  return new Set(staleEntities((chain.driven || []).map((d) => d.entity_id), before, after, reads));
 }
 
 /* The calendars an automation's calendar triggers read: `trigger: calendar` (or the legacy
@@ -1720,6 +1812,78 @@ export class ReplayScheduler {
   }
 }
 
+/* The two replays of a chain (#53): `baseline` with the live configs and `after` with the edits,
+ * on the same timeline. Each is a ReplayScheduler whose `start(role, seq, opts)` sends it under
+ * its role, so neither supersedes the other. A config edit (`change("config")`) touches only
+ * after; any other change (timeline, window, chain) both. After runs only while some member is
+ * edited (`setEdited`); losing the last edit drops it, the replay in flight included. */
+export class ReplayPair {
+  constructor({ start, cancel, enabled = true, ...clock }) {
+    const make = (role) => new ReplayScheduler({ ...clock, enabled, start: (seq, opts) => start(role, seq, opts), cancel: (seq) => cancel(role, seq) });
+    this.baseline = make("baseline");
+    this.after = make("after");
+    this.edited = false;
+  }
+
+  get running() {
+    return this.baseline.running || this.after.running;
+  }
+
+  get dirty() {
+    return this.baseline.dirty || this.after.dirty;
+  }
+
+  scheduler(role) {
+    return role === "after" ? this.after : this.baseline;
+  }
+
+  change(kind = null) {
+    if (kind !== "config") this.baseline.change();
+    if (this.edited) this.after.change();
+  }
+
+  setEdited(on) {
+    if (!!on === this.edited) return;
+    this.edited = !!on;
+    if (this.edited) this.after.change();
+    else this.after.invalidate();
+  }
+
+  setEnabled(on) {
+    this.baseline.setEnabled(on);
+    this.after.setEnabled(on);
+  }
+
+  setReady(ready) {
+    this.baseline.setReady(ready);
+    this.after.setReady(ready);
+  }
+
+  runNow() {
+    this.baseline.runNow();
+    if (this.edited) this.after.runNow();
+  }
+
+  finish(role, seq) {
+    return this.scheduler(role).finish(seq);
+  }
+
+  invalidate() {
+    this.baseline.invalidate();
+    this.after.invalidate();
+  }
+
+  reset() {
+    this.baseline.reset();
+    this.after.invalidate();
+    if (this.edited) this.after.change();
+  }
+
+  dispose() {
+    this.invalidate();
+  }
+}
+
 const pad2 = (n) => String(n).padStart(2, "0");
 
 /* `YYYY-MM-DDTHH:MM` in zone tz (default: the browser's), the value format of
@@ -2251,7 +2415,7 @@ const ORIGIN_DOMAINS = new Set(["input_boolean", "input_number", "input_select",
 
 /* The body of event_simulator/scenarios/save for the panel's current state. Times go
  * out as UTC ISO strings with a `Z`, the offset the store insists on. */
-export function scenarioPayload({ name, entityId, automation, start, end, tracks, labels = [], suggestOptions = null, helpers = [], lanes = [] }) {
+export function scenarioPayload({ name, entityId, automation, start, end, tracks, labels = [], suggestOptions = null, helpers = [], lanes = [], chain = null }) {
   const initial_states = {};
   const events = [];
   const track_shifts = {};
@@ -2275,6 +2439,11 @@ export function scenarioPayload({ name, entityId, automation, start, end, tracks
   // Without their origins (#53): the store refuses them, and a load adopts the recorded ones back.
   const bus_events = (lanes || []).flatMap((l) => [...(l.shift?.before ?? []), ...l.events, ...(l.shift?.after ?? [])].map(withoutOrigin)).sort((a, b) => parseTime(a.at) - parseTime(b.at));
   const lane_shifts = Object.fromEntries((lanes || []).filter((l) => trackOffset(l)).map((l) => [l.id, { offset: trackOffset(l) }]));
+  // The chain (#53): the members dropped from it and the other members' edits (the selected
+  // automation's is `automation`), each only when there is one.
+  const excluded = asList(chain?.excluded);
+  const configs = isObject(chain?.configs) ? chain.configs : {};
+  const savedChain = { ...(excluded.length ? { excluded: [...excluded] } : {}), ...(Object.keys(configs).length ? { configs } : {}) };
   return {
     name: String(name ?? "").trim(),
     automation_entity_id: entityId || null,
@@ -2294,6 +2463,7 @@ export function scenarioPayload({ name, entityId, automation, start, end, tracks
     ...(savedHelpers(helpers).length ? { helpers: savedHelpers(helpers) } : {}),
     ...(bus_events.length ? { bus_events } : {}),
     ...(Object.keys(lane_shifts).length ? { lane_shifts } : {}),
+    ...(Object.keys(savedChain).length ? { chain: savedChain } : {}),
   };
 }
 
@@ -2334,6 +2504,15 @@ function savedHelpers(helpers) {
 /* The helpers a saved scenario replays with, as helper views. */
 export function helpersFromScenario(scenario) {
   return asList(scenario?.helpers).map(helperView).filter(Boolean);
+}
+
+/* A saved scenario's chain (#53): {excluded, configs}, the members dropped from it and each other
+ * member's edited config; none for one saved without (the root alone, or before chains). */
+export function chainFromScenario(scenario) {
+  const raw = isObject(scenario?.chain) ? scenario.chain : {};
+  const excluded = Array.isArray(raw.excluded) ? raw.excluded.filter((id) => typeof id === "string") : [];
+  const configs = Object.fromEntries(Object.entries(isObject(raw.configs) ? raw.configs : {}).filter(([, config]) => isObject(config)));
+  return { excluded, configs };
 }
 
 /* The tracks a saved scenario describes: [{entity_id, initial, events}] in its

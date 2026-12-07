@@ -4,6 +4,7 @@ import { test } from "node:test";
 
 import {
   adoptRecorded,
+  chainFromScenario,
   checkScenarioName,
   describeRunError,
   groupWarnings,
@@ -11,6 +12,7 @@ import {
   helpersFromScenario,
   insertEvent,
   normalizeResult,
+  saveMessage,
   normalizeWarning,
   scenarioErrorMessage,
   scenarioFingerprint,
@@ -302,4 +304,37 @@ test("a loaded shifted lane is parked again", () => {
   assert.equal(restored.shift.offset, 22 * 3600e3);
   assert.equal(restored.events.length, 1);
   assert.equal(restored.shift.after.length, 2);
+});
+
+// ---- the chain (#53) -----------------------------------------------------------
+
+const CFG_B = { alias: "B", triggers: [{ trigger: "event", event_type: "timer.finished" }], actions: [{ action: "light.turn_off", target: { entity_id: "light.hall" } }] };
+
+test("the save payload keeps the chain's dropped members and member edits, only when there are any", () => {
+  const plain = { name: "Hall", entityId: "automation.a", automation: AUTOMATION, ...WIN, tracks: panelTracks() };
+  assert.equal("chain" in scenarioPayload(plain), false);
+  assert.equal("chain" in scenarioPayload({ ...plain, chain: { excluded: [], configs: {} } }), false);
+  const edited = scenarioPayload({ ...plain, chain: { excluded: [], configs: { "automation.b": CFG_B } } });
+  assert.deepEqual(edited.chain, { configs: { "automation.b": CFG_B } });
+  const dropped = scenarioPayload({ ...plain, chain: { excluded: ["automation.c"], configs: {} } });
+  assert.deepEqual(dropped.chain, { excluded: ["automation.c"] });
+  assert.notEqual(scenarioFingerprint(edited), scenarioFingerprint(scenarioPayload(plain)), "an edit to a member is an unsaved change");
+  assert.equal(saveMessage(edited).chain, edited.chain);
+});
+
+test("a saved chain loads back: root, dropped members and member edits", () => {
+  const plain = { name: "Hall", entityId: "automation.a", automation: AUTOMATION, ...WIN, tracks: panelTracks() };
+  const chain = { excluded: ["automation.c"], configs: { "automation.b": CFG_B } };
+  // What the store hands back: the body as saved, the events packed.
+  const stored = { ...saveMessage(scenarioPayload({ ...plain, chain })), scenario_id: "s1" };
+  assert.equal(stored.automation_entity_id, "automation.a");
+  assert.deepEqual(chainFromScenario(stored), chain);
+  assert.deepEqual(scenarioPayload({ ...plain, chain: chainFromScenario(stored) }).chain, chain, "saving it again changes nothing");
+});
+
+test("a scenario saved without a chain loads as the root alone, and junk is left out", () => {
+  assert.deepEqual(chainFromScenario({ automation: AUTOMATION }), { excluded: [], configs: {} });
+  assert.deepEqual(chainFromScenario(null), { excluded: [], configs: {} });
+  assert.deepEqual(chainFromScenario({ chain: { excluded: "automation.c", configs: [] } }), { excluded: [], configs: {} });
+  assert.deepEqual(chainFromScenario({ chain: { excluded: ["automation.c", 3], configs: { "automation.b": CFG_B, "automation.d": "text" } } }), { excluded: ["automation.c"], configs: { "automation.b": CFG_B } });
 });
