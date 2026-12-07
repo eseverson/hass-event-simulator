@@ -541,6 +541,7 @@ export function normalizeResult(raw) {
         trigger: o.trigger ?? trace?.trigger ?? null,
         trace,
         id: o.id ?? o.run_id ?? trace?.run_id ?? null,
+        automation: Number.isInteger(o.automation) ? o.automation : null,
       };
     })
     .filter((run) => Number.isFinite(run.started));
@@ -553,6 +554,8 @@ export function normalizeResult(raw) {
       data: c.data ?? {},
       target: c.target ?? null,
       run: c.run ?? null,
+      automation: Number.isInteger(c.automation) ? c.automation : null,
+      executed: typeof c.executed === "boolean" ? c.executed : null,
       raw: c,
     }))
     .filter((c) => Number.isFinite(c.t));
@@ -846,6 +849,153 @@ export function buildChainScenario({ chain, configs = {}, start, end, tracks, bu
   scenario.simulated = chain.simulated.map(({ entity_id, domain, config }) => ({ entity_id, domain, config }));
   scenario.simulated_inputs = split.inputs;
   return scenario;
+}
+
+// ---- comparing two replays of a chain ------------------------------------------
+//
+// A chain replay runs twice: a baseline with the live configs and an "after" with the user's
+// edits. These pure functions pair the two runs, say what changed, check the baseline against
+// what Home Assistant really did, and flag helpers whose driving calls changed.
+
+export const PAIR_TOLERANCE_MS = 1000;
+export const ACCURACY_TOLERANCE_MS = 5000;
+
+/* Outcomes whose actions started: what live Home Assistant fires `automation_triggered` for. */
+const STARTED_OUTCOMES = new Set(["fired", "aborted", "error", "cancelled", "unfinished"]);
+
+/* Pairs (a, b) from two lists, greedily by the smallest distance first, each used once. */
+function nearestPairs(xs, ys, key, tolerance, compatible = () => true) {
+  const cands = [];
+  xs.forEach((x, i) => ys.forEach((y, j) => {
+    const d = Math.abs(key(x) - key(y));
+    if (d <= tolerance && compatible(x, y)) cands.push({ i, j, d });
+  }));
+  cands.sort((p, q) => p.d - q.d || p.i - q.i || p.j - q.j);
+  const usedX = new Set();
+  const usedY = new Set();
+  const pairs = [];
+  for (const c of cands) {
+    if (usedX.has(c.i) || usedY.has(c.j)) continue;
+    usedX.add(c.i);
+    usedY.add(c.j);
+    pairs.push([c.i, c.j]);
+  }
+  return { pairs, restX: xs.map((_, i) => i).filter((i) => !usedX.has(i)), restY: ys.map((_, j) => j).filter((j) => !usedY.has(j)) };
+}
+
+/* The runs of two replays paired as [{before, after}]; a side with no partner is null. Runs
+ * pair when `automation` and `trigger.idx` agree and their starts are within `toleranceMs`,
+ * nearest first. In order of start. */
+export function pairRuns(before, after, toleranceMs = PAIR_TOLERANCE_MS) {
+  const same = (a, b) => a.automation === b.automation && (a.trigger?.idx ?? null) === (b.trigger?.idx ?? null);
+  const { pairs, restX, restY } = nearestPairs(before, after, (r) => r.started, toleranceMs, same);
+  const out = [
+    ...pairs.map(([i, j]) => ({ before: before[i], after: after[j] })),
+    ...restX.map((i) => ({ before: before[i], after: null })),
+    ...restY.map((j) => ({ before: null, after: after[j] })),
+  ];
+  const at = (p) => (p.before ?? p.after).started;
+  return out.sort((p, q) => at(p) - at(q));
+}
+
+/* The entity ids a call targets, sorted: `target.entity_id`, else `data.entity_id`. */
+function callEntityIds(call) {
+  const raw = call.target?.entity_id ?? call.data?.entity_id;
+  const ids = raw == null ? [] : Array.isArray(raw) ? raw : [raw];
+  return ids.map(String).sort();
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (isObject(value)) return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(",")}}`;
+  return JSON.stringify(value) ?? "null";
+}
+
+/* What a call does, for comparing: `domain.service`, the entities it targets and its data. */
+function callSignature(call) {
+  const { entity_id, ...rest } = isObject(call.data) ? call.data : {};
+  return `${call.domain}.${call.service}|${callEntityIds(call).join(",")}|${stableJson(rest)}`;
+}
+
+function callsOfRun(result, run) {
+  return result.calls.filter((c) => c.run != null && (c.run === run.index || (run.id != null && c.run === run.id)) && c.automation === run.automation);
+}
+
+/* How two replays differ, by automation index: `{byAutomation: {index: [{before, after, change}]}}`.
+ * `change` is "same", "added" (only after), "lost" (only before), "outcome" (the raw outcome
+ * differs) or "calls" (the calls differ as `domain.service` + target entities + data, in order). */
+export function diffReplays(before, after) {
+  const byAutomation = {};
+  for (const { before: b, after: a } of pairRuns(before.runs, after.runs)) {
+    let change;
+    if (!a) change = "lost";
+    else if (!b) change = "added";
+    else if (b.outcomeLabel !== a.outcomeLabel) change = "outcome";
+    else {
+      const sig = (result, run) => callsOfRun(result, run).map(callSignature);
+      change = stableJson(sig(before, b)) === stableJson(sig(after, a)) ? "same" : "calls";
+    }
+    const key = (b ?? a).automation;
+    (byAutomation[key] ??= []).push({ before: b, after: a, change });
+  }
+  return { byAutomation };
+}
+
+/* The baseline checked against the real runs. `liveRuns` is {automation_entity_id: [iso]};
+ * `members` the chain's entity ids, index i being the runs' `automation` i. Each member's live
+ * times pair with the baseline runs whose actions started, within `toleranceMs`. `missing` are
+ * live runs the baseline lacks, `extra` baseline runs that never happened live. */
+export function accuracyCheck(liveRuns, baseline, members, toleranceMs = ACCURACY_TOLERANCE_MS) {
+  let matched = 0;
+  const missing = [];
+  const extra = [];
+  members.forEach((entityId, index) => {
+    const live = ((liveRuns || {})[entityId] || []).map(parseTime).filter(Number.isFinite);
+    const sim = baseline.runs.filter((r) => r.automation === index && STARTED_OUTCOMES.has(r.outcomeLabel)).map((r) => r.started);
+    const { pairs, restX, restY } = nearestPairs(live, sim, (t) => t, toleranceMs);
+    matched += pairs.length;
+    for (const i of restX) missing.push({ entity_id: entityId, at: live[i] });
+    for (const j of restY) extra.push({ entity_id: entityId, at: sim[j] });
+  });
+  const byTime = (p, q) => p.at - q.at;
+  return { matched, missing: missing.sort(byTime), extra: extra.sort(byTime) };
+}
+
+/* The spans of [start, end] where a helper's recorded and simulated states differ, as
+ * [{from, to}] in ms. `recordedTrack` is {initial: {state}|null, events: [{at, state}]},
+ * `simulatedStates` [{at, state}]; a state before the first entry is unknown (null). */
+export function helperDivergence(recordedTrack, simulatedStates, start, end) {
+  const series = [];
+  if (recordedTrack?.initial) series.push({ t: start, state: recordedTrack.initial.state });
+  for (const e of recordedTrack?.events || []) series.push({ t: parseTime(e.at), state: e.state });
+  const recorded = series.filter((e) => Number.isFinite(e.t)).sort((p, q) => p.t - q.t);
+  const simulated = (simulatedStates || []).map((e) => ({ t: parseTime(e.at), state: e.state })).filter((e) => Number.isFinite(e.t)).sort((p, q) => p.t - q.t);
+  const stateAt = (list, t) => {
+    let state = null;
+    for (const e of list) {
+      if (e.t > t) break;
+      state = e.state;
+    }
+    return state;
+  };
+  const marks = [...new Set([start, end, ...recorded.map((e) => e.t), ...simulated.map((e) => e.t)].filter((t) => t >= start && t <= end))].sort((p, q) => p - q);
+  const spans = [];
+  for (let i = 0; i < marks.length - 1; i++) {
+    const from = marks[i];
+    if (stateAt(recorded, from) === stateAt(simulated, from)) continue;
+    const last = spans[spans.length - 1];
+    if (last && last.to === from) last.to = marks[i + 1];
+    else spans.push({ from, to: marks[i + 1] });
+  }
+  return spans;
+}
+
+/* The driven helpers (in `driven`) whose state a member reads (`reads`, ids) and whose targeted
+ * calls differ between the two replays: their simulated state may now be stale. */
+export function staleEntities(driven, before, after, reads) {
+  const read = new Set(reads || []);
+  const callsFor = (result, id) => result.calls.filter((c) => callEntityIds(c).includes(id)).map((c) => `${c.t}|${callSignature(c)}`);
+  return [...driven].filter((id) => read.has(id) && stableJson(callsFor(before, id)) !== stableJson(callsFor(after, id)));
 }
 
 /* The calendars an automation's calendar triggers read: `trigger: calendar` (or the legacy
