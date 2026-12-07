@@ -44,13 +44,13 @@ const CFG_C = { alias: "C", triggers: [{ trigger: "state", entity_id: "input_boo
 
 const chain = {
   automations: [
-    { entity_id: "automation.a", alias: "A", config: CFG_A, edited: false, reasons: [], reads: ["binary_sensor.door"] },
-    { entity_id: "automation.b", alias: "B", config: CFG_B, edited: false, reasons: [{ kind: "timer_event", entity_id: "timer.hall_occupancy", written_by: "automation.a" }], reads: ["sun.sun", "timer.hall_occupancy"] },
-    { entity_id: "automation.c", alias: "C", config: CFG_C, edited: false, reasons: [], reads: ["input_boolean.away", "light.hall"] },
+    { entity_id: "automation.a", alias: "A", config: CFG_A, edited: false, reasons: [], reads: ["binary_sensor.door"], fires: ["my_event"], calls: ["automation.b"] },
+    { entity_id: "automation.b", alias: "B", config: CFG_B, edited: false, reasons: [{ kind: "timer_event", entity_id: "timer.hall_occupancy", written_by: "automation.a" }], reads: ["sun.sun", "timer.hall_occupancy"], fires: [], calls: [] },
+    { entity_id: "automation.c", alias: "C", config: CFG_C, edited: false, reasons: [], reads: ["input_boolean.away", "light.hall"], fires: [], calls: [] },
   ],
   simulated: [
     { entity_id: "timer.hall_occupancy", domain: "timer", config: { duration: "0:05:00" }, written_by: ["automation.a"] },
-    { entity_id: "input_boolean.away", domain: "input_boolean", config: {}, written_by: [] },
+    { entity_id: "input_boolean.away", domain: "input_boolean", config: {}, written_by: ["automation.b"] },
   ],
   driven: [],
   live_runs: {},
@@ -75,7 +75,7 @@ test("isRecreated: a member called from outside (own_trigger false) is not", () 
 });
 
 test("isRecreated: a member called by a member is recreated", () => {
-  assert.equal(isRecreated(auto("automation.b", IN, false, "automation.a"), "x.y", chain, START), true);
+  assert.equal(isRecreated(auto("automation.b", IN, false, "automation.a"), "input_boolean.away", chain, START), true);
 });
 
 test("isRecreated: a non-member is never recreated, even when a member called it", () => {
@@ -454,4 +454,51 @@ test("an edit that cuts a link keeps the member it cut off in both replays, whos
   const edited = normalizeResult({ runs: [runOf(0, IN)], service_calls: [] });
   const rows = resultRows(cut.automations, before, edited);
   assert.deepEqual(rows.map((r) => r.pairs.map((p) => p.change)), [["same"], ["lost"]]);
+});
+
+test("a member's write through a script is kept, since the sandbox only records script calls (ruling R23, the reviewer's probe)", () => {
+  // A writes input_select.mode only through script.goodnight; B writes it directly, so it is simulated, written by B alone.
+  const probe = {
+    automations: [{ entity_id: "automation.a" }, { entity_id: "automation.b" }],
+    simulated: [{ entity_id: "input_select.mode", domain: "input_select", config: {}, written_by: ["automation.b"] }],
+  };
+  const night = { at: "2026-01-01T22:00:00Z", state: "Night", attributes: {}, origin: auto("automation.a", "2026-01-01T22:00:00Z") };
+  const track = { entity_id: "input_select.mode", initial: { state: "Home", attributes: {} }, events: [night] };
+  const out = splitSimulatedInputs([track], probe, START);
+  assert.deepEqual(out.inputs, [{ at: night.at, entity_id: "input_select.mode", state: "Night", attributes: {} }]);
+  assert.deepEqual(out.dropped, {});
+  // B's own write is recreated.
+  const byB = { ...night, origin: auto("automation.b", night.at) };
+  assert.deepEqual(splitSimulatedInputs([{ ...track, events: [byB] }], probe, START).dropped["input_select.mode"], [byB]);
+});
+
+test("a member's on/off is recreated only when the run's own automation calls it, or is it (ruling R23)", () => {
+  const calls = {
+    automations: [
+      { entity_id: "automation.a", calls: ["automation.b"] },
+      { entity_id: "automation.b", calls: [] },
+      { entity_id: "automation.c", calls: [] },
+    ],
+    simulated: [],
+  };
+  assert.equal(isRecreated(auto("automation.a", IN), "automation.b", calls, START), true, "A turns B off itself");
+  assert.equal(isRecreated(auto("automation.c", IN), "automation.b", calls, START), false, "C turns B off through a script");
+  assert.equal(isRecreated(auto("automation.b", IN), "automation.b", calls, START), true, "B's own run updates its own state");
+});
+
+test("a bus event a member's run fired is recreated only when that member fires its type itself (ruling R23)", () => {
+  const fires = {
+    automations: [
+      { entity_id: "automation.a", fires: ["hall_clear"] },
+      { entity_id: "automation.b", fires: [] },
+    ],
+    simulated: [],
+  };
+  assert.equal(isRecreatedBusEvent({ event_type: "hall_clear", data: {}, origin: auto("automation.a", IN) }, fires, START), true);
+  assert.equal(isRecreatedBusEvent({ event_type: "hall_clear", data: {}, origin: auto("automation.b", IN) }, fires, START), false, "B fires it through a script");
+  assert.equal(isRecreatedBusEvent({ event_type: "other", data: {}, origin: auto("automation.a", IN) }, fires, START), false);
+});
+
+test("scene calls of a chain have a heading of their own (ruling R23)", () => {
+  assert.equal(warningLabel("chain_through_scene"), "The chain is not followed through scenes");
 });

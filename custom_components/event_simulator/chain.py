@@ -55,13 +55,14 @@ _INSTANT = timedelta(microseconds=1)
 class Writes:
     """What an automation's own actions write, as far as its config says.
 
-    `entities`: the helper entities (`SIMULATED_DOMAINS`) its calls name. `events`: the event types its `event:` actions fire. `automations`: the automations its `automation.*` calls (and `homeassistant.turn_on` / `turn_off` / `toggle`) act on. `scripts`: the scripts its calls run. `templated`: slash paths (`actions/0`, `actions/1/then/0`) of its helper-domain calls whose target is a template, which only the recorder can resolve. `fired`: each `event:` action's type and data (`None` when the data is a template), to match against `event_data` filters; without an entry an event type matches every filter.
+    `entities`: the helper entities (`SIMULATED_DOMAINS`) its calls name. `events`: the event types its `event:` actions fire. `automations`: the automations its `automation.*` calls (and `homeassistant.turn_on` / `turn_off` / `toggle`) act on. `scripts`: the scripts its calls run. `scenes`: the scenes its calls turn on (`scene.turn_on`, `homeassistant.turn_on`), and `scene.apply` when it calls that; a scene sets its entities in the caller's context, but the sandbox only records scene calls. `templated`: slash paths (`actions/0`, `actions/1/then/0`) of its helper-domain calls whose target is a template, which only the recorder can resolve. `fired`: each `event:` action's type and data (`None` when the data is a template), to match against `event_data` filters; without an entry an event type matches every filter.
     """
 
     entities: frozenset[str] = frozenset()
     events: frozenset[str] = frozenset()
     automations: frozenset[str] = frozenset()
     scripts: frozenset[str] = frozenset()
+    scenes: frozenset[str] = frozenset()
     templated: tuple[str, ...] = ()
     fired: tuple[tuple[str, Any], ...] = field(default=(), hash=False)
 
@@ -93,6 +94,7 @@ def config_writes(config: Mapping[str, Any]) -> Writes:
     events: set[str] = set()
     automations: set[str] = set()
     scripts: set[str] = set()
+    scenes: set[str] = set()
     templated: list[str] = []
     fired: list[tuple[str, Any]] = []
     for path, node in _actions(config):
@@ -113,7 +115,19 @@ def config_writes(config: Mapping[str, Any]) -> Writes:
             scripts |= {entity_id for entity_id in call.entity_ids if _domain(entity_id) == "script"}
         elif call.domain == "script" and call.service not in ("turn_off", "reload"):
             scripts.add(f"script.{call.service}")
-    return Writes(frozenset(entities), frozenset(events), frozenset(automations), frozenset(scripts), tuple(templated), tuple(fired))
+        if call.domain in ("scene", "homeassistant") and call.service == "turn_on":
+            scenes |= {entity_id for entity_id in call.entity_ids if _domain(entity_id) == "scene"}
+        elif call.domain == "scene" and call.service == "apply":
+            scenes.add("scene.apply")
+    return Writes(
+        entities=frozenset(entities),
+        events=frozenset(events),
+        automations=frozenset(automations),
+        scripts=frozenset(scripts),
+        scenes=frozenset(scenes),
+        templated=tuple(templated),
+        fired=tuple(fired),
+    )
 
 
 def build_chain(
@@ -206,7 +220,7 @@ async def async_get_chain(
     configs: Mapping[str, dict[str, Any]] | None = None,
     exclude: Collection[str] = (),
 ) -> dict[str, Any]:
-    """The chain an edit to `root` sets off over [start, end), and what a replay of it simulates (spec §2): `{automations, simulated, driven, live_runs, warnings}`.
+    """The chain an edit to `root` sets off over [start, end), and what a replay of it simulates (spec §2): `{automations, simulated, driven, live_runs, warnings}`; each automation also gives what it `reads`, `fires` and `calls` (rulings R20, R23).
 
     `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. With edits the chain is the union of the edited configs' chain and the live configs' (ruling R22, `build_chains`), and a helper either config of a member writes is simulated. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times). Writes are counted from runs whose actions started in the window or up to `RUN_LOOKBACK` before it, and only where they fall in the window; `live_runs` holds only the runs that started in it. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, one whose settings differ from its window-start state gets `helper_config_changed`, and a running timer whose configured duration cannot be read gets `helper_config_uncertain` (see `_async_simulated`).
     """
@@ -288,6 +302,10 @@ async def async_get_chain(
             warnings.append(
                 _warning("chain_through_script", f"{member} calls {script}: the chain is not followed through scripts, so whatever {script} changes is not simulated")
             )
+        for scene in sorted(merged(member, lambda writes: writes.scenes)):
+            warnings.append(
+                _warning("chain_through_scene", f"{member} calls {scene}: the chain is not followed through scenes, so whatever {scene} sets is not simulated")
+            )
     if left_out:
         warnings.append(_warning("chain_truncated", f"The chain holds at most {MAX_AUTOMATIONS} automations; left out: {', '.join(left_out)}"))
 
@@ -307,6 +325,9 @@ async def async_get_chain(
                 "edited": member in edited,
                 "reasons": reasons[member],
                 "reads": sorted(nodes[member].reads),
+                # Ruling R23: what the member fires and calls itself, in either config, so the panel recreates a recorded bus event or on/off of a member only where the sandbox makes it again (a script or scene the member runs would have made it in the member's context too).
+                "fires": sorted(merged(member, lambda writes: writes.events)),
+                "calls": sorted(merged(member, lambda writes: writes.automations)),
             }
             for member in members
         ],

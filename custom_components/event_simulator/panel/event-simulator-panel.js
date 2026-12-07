@@ -593,6 +593,7 @@ export const WARNING_LABELS = {
   // The chain (chain.py) and an interacting replay of it (#53).
   templated_target: "Helper targets written as templates",
   chain_through_script: "The chain is not followed through scripts",
+  chain_through_scene: "The chain is not followed through scenes",
   chain_truncated: "The chain was cut short",
   helper_config_changed: "Helper settings changed since the window",
   helper_config_unreadable: "Helpers that replay from history instead",
@@ -769,18 +770,35 @@ export function chainMessage(entityId, start, end, { configs = {}, exclude = [] 
 const chainMembers = (chain) => new Set((chain?.automations || []).map((a) => a.entity_id));
 const simulatedIds = (chain) => new Set((chain?.simulated || []).map((s) => s.entity_id));
 
-/* True when the sandbox recreates this recorded change itself, so it is not replayed. An
- * automation's run is recreated when the automation is a chain member, it started inside the
- * window, and it ran on its own trigger or was called by a member (the sandbox runs only
- * members). A change nobody made (`none`) is recreated on a simulated timer going `idle`, the
- * timer finishing by itself; `state` is the new state. A person's change is never recreated. */
+/* Whether the sandbox starts the automation run of this origin itself: the automation is a chain
+ * member, the run started inside the window, and it ran on its own trigger or was called by a
+ * member (the sandbox runs only members; ruling R17). */
+function isRecreatedRun(origin, chain, start) {
+  if (origin?.kind !== "automation") return false;
+  const members = chainMembers(chain);
+  if (!members.has(origin.entity_id)) return false;
+  if (!(parseTime(origin.run_started) >= start)) return false;
+  return Boolean(origin.own_trigger) || members.has(origin.called_by);
+}
+
+const memberOf = (chain, entityId) => (chain?.automations || []).find((a) => a.entity_id === entityId);
+
+/* True when the sandbox recreates this recorded change of `entityId` (a simulated helper or a
+ * member's own entity) itself, so it is not replayed. An automation's change is recreated when
+ * the sandbox starts its run (isRecreatedRun) and that automation makes the change itself: it
+ * writes the helper (`simulated[].written_by`), or calls or is the member (`automations[].calls`).
+ * A script or scene the run calls makes its changes in the run's context too, but the sandbox only
+ * records those calls, so such a change is kept (ruling R23). A change nobody made (`none`) is
+ * recreated on a simulated timer going `idle`, the timer finishing by itself; `state` is the new
+ * state. A person's change is never recreated. */
 export function isRecreated(origin, entityId, chain, start, state = null) {
   if (!origin) return false;
-  const members = chainMembers(chain);
   if (origin.kind === "automation") {
-    if (!members.has(origin.entity_id)) return false;
-    if (!(parseTime(origin.run_started) >= start)) return false;
-    return Boolean(origin.own_trigger) || members.has(origin.called_by);
+    if (!isRecreatedRun(origin, chain, start)) return false;
+    const helper = (chain?.simulated || []).find((s) => s.entity_id === entityId);
+    if (helper) return asList(helper.written_by).includes(origin.entity_id);
+    if (memberOf(chain, entityId)) return origin.entity_id === entityId || asList(memberOf(chain, origin.entity_id)?.calls).includes(entityId);
+    return false;
   }
   if (origin.kind === "none") {
     return state === "idle" && String(entityId).startsWith("timer.") && simulatedIds(chain).has(entityId);
@@ -821,10 +839,11 @@ export function splitSimulatedInputs(tracks, chain, start) {
 }
 
 /* Whether the sandbox fires this recorded bus event itself: every `timer.*` of a simulated
- * timer (kept inputs run real timer calls, which fire these) and the ones a recreated run fired. */
+ * timer (kept inputs run real timer calls, which fire these) and the ones a recreated run fired
+ * through its own `event:` action (`automations[].fires`; one a script fired is kept, ruling R23). */
 export function isRecreatedBusEvent(ev, chain, start) {
   if (String(ev?.event_type).startsWith("timer.") && simulatedIds(chain).has(ev.data?.entity_id)) return true;
-  return isRecreated(ev?.origin, null, chain, start);
+  return isRecreatedRun(ev?.origin, chain, start) && asList(memberOf(chain, ev.origin.entity_id)?.fires).includes(ev.event_type);
 }
 
 /* The recorded bus events the sandbox does not recreate (see isRecreatedBusEvent). */

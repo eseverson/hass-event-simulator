@@ -86,6 +86,23 @@ def test_config_writes_counts_only_what_the_call_reaches():
     assert found.scripts == {"script.s", "script.announce"}
 
 
+def test_config_writes_reads_scene_calls():  # ruling R23
+    """A scene call sets entities in the caller's context, which the sandbox only records: `scene.turn_on` (or `homeassistant.turn_on`) names its scenes, `scene.apply` sets its own; `scene.create` sets nothing."""
+    config = {
+        "actions": [
+            {"action": "scene.turn_on", "target": {"entity_id": "scene.night"}},
+            {"action": "homeassistant.turn_on", "target": {"entity_id": ["scene.evening", "input_boolean.x"]}},
+            {"action": "scene.apply", "data": {"entities": {"input_boolean.y": "on"}}},
+            {"action": "scene.create", "data": {"scene_id": "snapshot", "snapshot_entities": ["light.hall"]}},
+        ]
+    }
+
+    found = config_writes(config)
+
+    assert found.scenes == {"scene.night", "scene.evening", "scene.apply"}
+    assert found.entities == {"input_boolean.x"}
+
+
 def test_config_writes_flags_templated_helper_target():  # Review Focus 1
     config = {"actions": [{"action": "input_boolean.turn_on", "target": {"entity_id": "input_boolean.{{ room }}"}}]}
 
@@ -353,7 +370,9 @@ async def test_chain_simulates_root_own_helpers_with_no_other_member(hass: HomeA
 
     result = await async_get_chain(hass, "automation.cooldown", *window())
 
-    assert result["automations"] == [{"entity_id": "automation.cooldown", "alias": "COOLDOWN", "config": cooldown, "edited": False, "reasons": [], "reads": ["binary_sensor.door", "timer.cooldown"]}]
+    assert result["automations"] == [
+        {"entity_id": "automation.cooldown", "alias": "COOLDOWN", "config": cooldown, "edited": False, "reasons": [], "reads": ["binary_sensor.door", "timer.cooldown"], "fires": [], "calls": []}
+    ]
     assert result["simulated"] == [
         {"entity_id": "timer.cooldown", "domain": "timer", "config": {"name": "Cooldown", "duration": "0:10:00", "restore": True}, "written_by": ["automation.cooldown"]}
     ]
@@ -651,6 +670,32 @@ async def test_chain_warns_on_script_in_chain(hass: HomeAssistant):
     messages = [warning["message"] for warning in result["warnings"]]
     assert "script.announce" in messages[0] and "automation.a" in messages[0]
     assert "script.notify" in messages[1]
+
+
+async def test_chain_warns_on_scene_in_chain(hass: HomeAssistant):  # ruling R23
+    a = automation("a", [on("binary_sensor.door")], [{"action": "scene.turn_on", "target": {"entity_id": "scene.night"}}, {"action": "scene.apply", "data": {"entities": {"input_boolean.x": "on"}}}])
+    await setup(hass, [a])
+
+    result = await async_get_chain(hass, "automation.a", *window())
+
+    assert codes(result) == ["chain_through_scene", "chain_through_scene"]
+    messages = [warning["message"] for warning in result["warnings"]]
+    assert "scene.apply" in messages[0] and "automation.a" in messages[0]
+    assert "scene.night" in messages[1]
+
+
+async def test_chain_says_what_each_member_fires_and_calls(hass: HomeAssistant):  # ruling R23
+    """The panel recreates a member's recorded bus event only when the member fires that type itself, and a member's on/off only when the run's automation calls it: a script could have done either."""
+    a = automation("a", [on("binary_sensor.door")], [{"event": "hall_clear"}, {"action": "automation.turn_off", "target": {"entity_id": "automation.b"}}])
+    b = automation("b", [{"trigger": "event", "event_type": "hall_clear"}], [{"action": "script.goodnight"}])
+    await setup(hass, [a, b])
+
+    result = await async_get_chain(hass, "automation.a", *window())
+
+    assert [(item["entity_id"], item["fires"], item["calls"]) for item in result["automations"]] == [
+        ("automation.a", ["hall_clear"], ["automation.b"]),
+        ("automation.b", [], []),
+    ]
 
 
 async def test_chain_warns_when_truncated(hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch):
