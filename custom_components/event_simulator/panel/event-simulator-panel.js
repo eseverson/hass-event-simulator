@@ -3582,6 +3582,8 @@ const HINTS_H = 26;
 const BUS_H = 22;
 const BUS_CLASSES = 6; // event types with their own color; the rest share the last
 const FIRES_H = 26;
+// Home Assistant's automation icon (mdi:robot), before an automation's Runs row in the timeline.
+const AUTOMATION_ICON = `<svg class="auto-icon" viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M12,2A2,2 0 0,1 14,4C14,4.74 13.6,5.39 13,5.73V7H14A7,7 0 0,1 21,14H22A1,1 0 0,1 23,15V18A1,1 0 0,1 22,19H21V20A2,2 0 0,1 19,22H5A2,2 0 0,1 3,20V19H2A1,1 0 0,1 1,18V15A1,1 0 0,1 2,14H3A7,7 0 0,1 10,7H11V5.73C10.4,5.39 10,4.74 10,4A2,2 0 0,1 12,2M7.5,13A2.5,2.5 0 0,0 5,15.5A2.5,2.5 0 0,0 7.5,18A2.5,2.5 0 0,0 10,15.5A2.5,2.5 0 0,0 7.5,13M16.5,13A2.5,2.5 0 0,0 14,15.5A2.5,2.5 0 0,0 16.5,18A2.5,2.5 0 0,0 19,15.5A2.5,2.5 0 0,0 16.5,13Z"/></svg>`;
 
 /* The Fires row's marker for a fire mark (see fireMarks): shape as well as color. */
 function fireMarker(m, x, y) {
@@ -6904,27 +6906,35 @@ class EventSimulatorPanel extends Base {
       parts.push(this._hintsRow(scale));
       if (this._suggestion(this._suggestSel)) parts.push(this._firesRow(scale));
     }
-    if (this._mode === "replay" && this._result) parts.push(this._accuracyHtml());
-    if (this._mode === "replay" && (this._result || this._running)) parts.push(this._resultsRows(scale));
-    if (this._mode === "replay" && this._result) {
+    // Replay mode groups the rows (#53): the automations' runs, then the entities they replay against. The headers are no `data-row`, so hit-testing is as before.
+    const replay = this._mode === "replay";
+    if (replay && (this._result || this._running)) {
+      parts.push(this._groupHtml("Automations"));
+      if (this._result) parts.push(this._accuracyHtml());
+      parts.push(this._resultsRows(scale));
+    }
+    const entities = [];
+    if (replay && this._result) {
       for (const [id, states] of Object.entries(this._result.helperStates || {})) {
         // With Chain off nothing is simulated: a result from before it went off draws no helper rows of its chain.
         if (!this._chainOn && trackBadge(id, this._resultChain) === "simulated") continue;
         // A simulated helper with a track is drawn on it (#53).
-        if (!this._simulatedStates(this._track(id))) parts.push(this._helperRow(scale, id, states));
+        if (!this._simulatedStates(this._track(id))) entities.push(this._helperRow(scale, id, states));
       }
     }
     if (this._mode === "suggest") {
       const bus = this._busLaneEvents();
-      if (bus.length) parts.push(this._busEventsRow(scale, bus));
+      if (bus.length) entities.push(this._busEventsRow(scale, bus));
     } else {
-      if (this._deviceLanes.unsupported.length) parts.push(this._unsupportedRow());
-      for (const lane of this._lanes) parts.push(this._laneRow(lane, scale));
+      if (this._deviceLanes.unsupported.length) entities.push(this._unsupportedRow());
+      for (const lane of this._lanes) entities.push(this._laneRow(lane, scale));
     }
     for (const id of this._calendarIds()) {
-      if (this._calendars[id]) parts.push(this._calendarRow(scale, id));
+      if (this._calendars[id]) entities.push(this._calendarRow(scale, id));
     }
-    for (const track of this._tracks) parts.push(this._trackRow(track, scale));
+    for (const track of this._tracks) entities.push(this._trackRow(track, scale));
+    if (replay && entities.length) parts.push(this._groupHtml("Entities"));
+    parts.push(...entities);
     tl.innerHTML = parts.join("");
     // The hover line starts under the axis and its scroll bar.
     const axis = tl.querySelector(".axis-row");
@@ -6932,6 +6942,11 @@ class EventSimulatorPanel extends Base {
     if (axis && cursor) cursor.style.top = `${axis.offsetHeight}px`;
     this._placeLabelPopover(scale);
     this._placeHintPopover(scale);
+  }
+
+  /* A group's header in the replay timeline: a label over its rows, not a row itself. */
+  _groupHtml(text) {
+    return `<div class="tl-group" role="heading" aria-level="3">${esc(text)}</div>`;
   }
 
   /* Suggest mode's Events lane: every recorded bus event (event triggers are mined from them). */
@@ -7538,7 +7553,7 @@ class EventSimulatorPanel extends Base {
   /* The Runs row of a replay of one automation, as before chains. */
   _resultsRow(scale) {
     if (!this._result) {
-      return `<div class="row"><div class="track-head"><span class="name">Runs</span><span class="meta">running…</span></div>
+      return `<div class="row automation"><div class="track-head">${AUTOMATION_ICON}<span class="name">Runs</span><span class="meta">running…</span></div>
         <svg class="results" width="${scale.width}" height="${RESULTS_H}"></svg></div>`;
     }
     const { runs, calls } = this._result;
@@ -7564,8 +7579,8 @@ class EventSimulatorPanel extends Base {
       marks += `<line x1="${x}" x2="${x}" y1="25" y2="${RESULTS_H - 2}" class="call-tick"/>`;
     }
     return `
-      <div class="row results-row${this._running ? " updating" : ""}">
-        <div class="track-head"><span class="name">Runs</span><span class="meta">${summary} · ${calls.length} service call${calls.length === 1 ? "" : "s"}${stale}</span></div>
+      <div class="row automation results-row${this._running ? " updating" : ""}">
+        <div class="track-head">${AUTOMATION_ICON}<span class="name">Runs</span><span class="meta">${summary} · ${calls.length} service call${calls.length === 1 ? "" : "s"}${stale}</span></div>
         <svg class="results" data-row="results" width="${scale.width}" height="${RESULTS_H}">
           ${this._gridLines(scale, RESULTS_H)}${marks}
         </svg>
@@ -7630,8 +7645,8 @@ class EventSimulatorPanel extends Base {
     else if (first && (this._resultStale || (split && this._after.stale))) status = ` <span class="stale">inputs changed since this run</span>`;
     const name = named ? row.alias : "Runs";
     return `
-      <div class="row results-row${this._running ? " updating" : ""}">
-        <div class="track-head"><span class="name">${esc(name)}</span>${named && row.alias !== row.entity_id ? `<span class="eid mono">${esc(row.entity_id)}</span>` : ""}<span class="meta">${meta}${status}</span></div>
+      <div class="row automation results-row${this._running ? " updating" : ""}">
+        <div class="track-head">${AUTOMATION_ICON}<span class="name">${esc(name)}</span>${named && row.alias !== row.entity_id ? `<span class="eid mono">${esc(row.entity_id)}</span>` : ""}<span class="meta">${meta}${status}</span></div>
         <svg class="results" data-row="results" data-member="${row.index}" width="${scale.width}" height="${height}">${marks}</svg>
       </div>`;
   }
@@ -8975,6 +8990,11 @@ class EventSimulatorPanel extends Base {
       .run-row { display: flex; align-items: center; gap: 12px; flex: 1 1 100%; flex-wrap: wrap; }
       .auto-run { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
       .updating { opacity: .55; transition: opacity .2s; }
+      .tl-group { margin: 12px 0 0; padding: 0 0 2px; border-bottom: 1px solid var(--divider-color); color: var(--secondary-text-color); font-size: 0.75em; font-weight: 500; letter-spacing: .06em; text-transform: uppercase; }
+      .row.automation { padding: 2px 0 4px; border-radius: 6px; background: var(--secondary-background-color); background: color-mix(in srgb, var(--primary-color) 8%, var(--card-background-color, #fff)); }
+      .row.automation .track-head { padding-left: 6px; padding-right: 6px; }
+      .row.automation svg.results { background: color-mix(in srgb, var(--primary-color) 5%, var(--secondary-background-color, #f5f5f5)); }
+      .auto-icon { flex: none; align-self: center; margin-right: -4px; fill: currentColor; color: var(--primary-color); }
       .updating-note { display: inline-flex; align-items: center; gap: 4px; }
       .spinner.small { width: 10px; height: 10px; border-width: 2px; }
       .alert { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 0.92em; }
