@@ -32,7 +32,7 @@
 
 1. **A helper target written as a template** (`entity_id: "input_boolean.{{ room }}_occupied"`): the chain must still include the helpers that template wrote in the window (observed writes) and name the template in a `templated_target` warning, not silently miss the link. Pinned in Task 5.
 2. **An `input_datetime` or `input_number` helper whose recorded attributes lack its settings** (`has_date`/`has_time`, `min`/`max`/`step` are kept out of the recorder): the config must come from the live state, and the helper must set up in the sandbox. Pinned in Tasks 1 and 5.
-3. **A timer paused at the window start, or active with `finishes_at` already past** (it ran out while HA was down): the paused timer keeps its `remaining`, the overdue one finishes at the window start and fires `timer.finished` there. Pinned in Task 2.
+3. **A timer paused at the window start, or active with `finishes_at` already past** (it ran out while HA was down): the paused timer keeps its `remaining`; the overdue one goes `idle` at the window start, and no chain automation reacts to that finish, exactly as live Home Assistant after a restart (it finishes during setup, before automation triggers attach). Pinned in Task 2.
 4. **A kept input the helper refuses** (a person set an `input_number` to a value outside today's `min`/`max`, or chose an `input_select` option that no longer exists): skipped with a `simulated_input_skipped` warning; the replay goes on. Pinned in Task 3.
 5. **A chain automation that is off at the window start**, which another chain automation turns on: it restores off, the `automation.turn_on` call executes and turns it on, and its own trigger works from then on. Pinned in Task 2.
 
@@ -139,7 +139,7 @@ def test_edited_timer_duration_moves_the_downstream_runs():
 def test_running_timer_at_window_start_resumes():
     # recorded at start: active, finishes_at = START + 4 min -> B runs at 00:04.
 def test_paused_timer_at_window_start_keeps_remaining():          # Review Focus 3
-def test_overdue_timer_at_window_start_finishes_at_start():       # Review Focus 3: finishes_at before START -> B runs at START
+def test_overdue_timer_at_window_start_finishes_at_start():       # Review Focus 3: finishes_at before START -> timer idle at START, no B/C runs (as live after a restart)
 def test_chain_automation_off_at_start_is_turned_on_by_another(): # Review Focus 5: own state off; A calls automation.turn_on on B; B fires afterward
 def test_ping_pong_between_chain_automations_is_a_runaway_loop(): # A: boolean on -> off, B: off -> on; result warns runaway_loop
 def test_reload_calls_are_never_executed():                       # input_boolean.reload recorded with executed False; helper still there afterward
