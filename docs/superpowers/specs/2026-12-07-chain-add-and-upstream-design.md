@@ -1,6 +1,6 @@
 # Chain: add automations by hand, and include upstream ones
 
-Status: approved 2026-12-07. Follows the interacting-automations design (`2026-12-06-interacting-automations-design.md`) and the Chain switch (`2026-12-07-chain-toggle-and-row-groups-design.md`). Tracked in Forgejo #53. Scripts are #65, not this.
+Status: implemented 2026-12-07 (8f853c2..0a22d11). Follows the interacting-automations design (`2026-12-06-interacting-automations-design.md`) and the Chain switch (`2026-12-07-chain-toggle-and-row-groups-design.md`). Tracked in Forgejo #53. Scripts are #65, not this.
 
 ## Intent
 
