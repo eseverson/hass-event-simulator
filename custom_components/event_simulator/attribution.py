@@ -32,6 +32,16 @@ from homeassistant.util.json import json_loads
 CHUNK = 500
 
 
+class WindowRun(NamedTuple):
+    """An automation run of a window, from its `automation_triggered` row: whether one of its own triggers started it (the event names a `source`), and the context it was started in (`context_parent_id_bin`: the change it triggered on, or the run whose `automation.trigger` call started it)."""
+
+    entity_id: str
+    context_id: bytes
+    started: float
+    own_trigger: bool
+    parent_id: bytes | None
+
+
 class _Run(NamedTuple):
     """An automation run, from its `automation_triggered` row."""
 
@@ -121,10 +131,10 @@ def _automation_runs(session: Session, context_ids: Iterable[bytes]) -> dict[byt
     return runs
 
 
-def read_window_runs(session: Session, start: datetime, end: datetime) -> list[tuple[str, bytes, float]]:
-    """Recorder executor: every automation run whose actions started in [start, end), oldest first, as `(entity_id, context_id_bin, time_fired_ts)` of its `automation_triggered`."""
+def read_window_runs(session: Session, start: datetime, end: datetime) -> list[WindowRun]:
+    """Recorder executor: every automation run whose actions started in [start, end), oldest first, from its `automation_triggered` (`WindowRun`)."""
     rows = session.execute(
-        select(Events.context_id_bin, Events.time_fired_ts, EventData.shared_data, Events.event_data)
+        select(Events.context_id_bin, Events.context_parent_id_bin, Events.time_fired_ts, EventData.shared_data, Events.event_data)
         .select_from(Events)
         .join(EventTypes, Events.event_type_id == EventTypes.event_type_id)
         .outerjoin(EventData, Events.data_id == EventData.data_id)
@@ -136,9 +146,10 @@ def read_window_runs(session: Session, start: datetime, end: datetime) -> list[t
         .order_by(Events.time_fired_ts)
     ).all()
     runs = []
-    for context_id, started, shared, legacy in rows:
-        if isinstance(entity_id := _event_data(shared, legacy).get(ATTR_ENTITY_ID), str) and context_id is not None:
-            runs.append((entity_id, context_id, started))
+    for context_id, parent_id, started, shared, legacy in rows:
+        data = _event_data(shared, legacy)
+        if isinstance(entity_id := data.get(ATTR_ENTITY_ID), str) and context_id is not None:
+            runs.append(WindowRun(entity_id, context_id, started, ATTR_SOURCE in data, parent_id))
     return runs
 
 

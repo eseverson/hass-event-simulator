@@ -22,7 +22,7 @@ from homeassistant.helpers.recorder import session_scope
 from homeassistant.helpers.template import is_template_string
 from homeassistant.util import dt as dt_util
 
-from .attribution import read_context_writes, read_window_runs
+from .attribution import WindowRun, read_context_writes, read_window_runs
 from .history import (
     _PAYLOAD_KEYS,
     MAX_ENTITIES,
@@ -222,7 +222,7 @@ async def async_get_chain(
 ) -> dict[str, Any]:
     """The chain an edit to `root` sets off over [start, end), and what a replay of it simulates (spec §2): `{automations, simulated, driven, live_runs, warnings}`; each automation also gives what it `reads`, `fires` and `calls` (rulings R20, R23).
 
-    `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. With edits the chain is the union of the edited configs' chain and the live configs' (ruling R22, `build_chains`), and a helper either config of a member writes is simulated. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times). Writes are counted from runs whose actions started in the window or up to `RUN_LOOKBACK` before it, and only where they fall in the window; `live_runs` holds only the runs that started in it. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, one whose settings differ from its window-start state gets `helper_config_changed`, and a running timer whose configured duration cannot be read gets `helper_config_uncertain` (see `_async_simulated`).
+    `configs` (`{entity_id: config}`, the panel's edited configs) stand in for the live configs when reading what each automation reads and writes; one with no live automation takes part as well. With edits the chain is the union of the edited configs' chain and the live configs' (ruling R22, `build_chains`), and a helper either config of a member writes is simulated. What the recorder says the window's runs wrote is always of the live automations: it resolves templated helper targets (`templated_target`), and gives `driven` (the entities other than simulated helpers and the chain's own automations that the chain's runs changed) and `live_runs` (each member's `automation_triggered` times of the runs a replay starts too, `_live_runs`). Writes are counted from runs whose actions started in the window or up to `RUN_LOOKBACK` before it, and only where they fall in the window; `live_runs` holds only the runs that started in it. A simulated helper's `config` is rebuilt from its live state (`config_from_state`); one that has no live state, or whose state lacks a required setting, is left out with `helper_config_unreadable`, one whose settings differ from its window-start state gets `helper_config_changed`, and a running timer whose configured duration cannot be read gets `helper_config_uncertain` (see `_async_simulated`).
     """
     start, end = dt_util.as_utc(start), dt_util.as_utc(end)
     check_window(start, end)
@@ -243,8 +243,8 @@ async def async_get_chain(
     wanted = {entity_id for found in (templated, live_templated) for entity_id, items in found.items() if items}
     runs, written = await get_instance(hass).async_add_executor_job(partial(_read_runs, hass, start, end, wanted))
     runs_of: dict[str, list[tuple[bytes, float]]] = {}
-    for entity_id, context_id, started in runs:
-        runs_of.setdefault(entity_id, []).append((context_id, started))
+    for run in runs:
+        runs_of.setdefault(run.entity_id, []).append((run.context_id, run.started))
 
     def recorded_writes(entity_id: str) -> set[str]:
         return set().union(*(written.get(context_id, ()) for context_id, _ in runs_of.get(entity_id, ())))
@@ -333,9 +333,7 @@ async def async_get_chain(
         ],
         "simulated": simulated,
         "driven": [{"entity_id": entity_id, "written_by": writers} for entity_id, writers in sorted(driven.items())],
-        "live_runs": {
-            member: [dt_util.utc_from_timestamp(started).isoformat() for _, started in runs_of.get(member, ()) if started >= start.timestamp()] for member in members
-        },
+        "live_runs": _live_runs(runs, members, start),
         "warnings": warnings,
     }
 
@@ -392,6 +390,22 @@ async def _async_simulated(hass: HomeAssistant, members: list[str], entities: Ma
     return simulated, warnings
 
 
+def _live_runs(runs: list[WindowRun], members: list[str], start: datetime) -> dict[str, list[str]]:
+    """Each member's runs that started in the window and that a replay starts too (ruling R25), ISO UTC: one its own trigger started, or one a call from such a run started (its parent context is that run's). A run started from outside the chain (the editor's Run actions, an `automation.trigger` by a person or another automation) is left out, and so is what it called: the sandbox starts neither, so the accuracy check would count them as missing."""
+    chained = set(members)
+    inside = [run for run in runs if run.entity_id in chained and run.started >= start.timestamp()]
+    kept: set[bytes] = set()
+    # Runs are oldest first, but a call and the run it starts share their time, so repeat until nothing more is kept.
+    grown = True
+    while grown:
+        grown = False
+        for run in inside:
+            if run.context_id not in kept and (run.own_trigger or run.parent_id in kept):
+                kept.add(run.context_id)
+                grown = True
+    return {member: [dt_util.utc_from_timestamp(run.started).isoformat() for run in inside if run.entity_id == member and run.context_id in kept] for member in members}
+
+
 def _settings(domain: str, state: str, attributes: Mapping[str, Any]) -> dict[str, Any] | None:
     """A helper's settings as its state shows them, without its name and icon; `None` when the state lacks one it needs. A timer's `duration` counts only while it is idle: running, it shows the duration of the current run, which `timer.start` can set."""
     try:
@@ -405,12 +419,12 @@ def _settings(domain: str, state: str, attributes: Mapping[str, Any]) -> dict[st
     return settings
 
 
-def _read_runs(hass: HomeAssistant, start: datetime, end: datetime, wanted: Collection[str]) -> tuple[list[tuple[str, bytes, float]], dict[bytes, set[str]]]:
+def _read_runs(hass: HomeAssistant, start: datetime, end: datetime, wanted: Collection[str]) -> tuple[list[WindowRun], dict[bytes, set[str]]]:
     """Recorder executor: the automation runs that started in the window or up to `RUN_LOOKBACK` before it (`read_window_runs`), and what the runs of the `wanted` automations wrote in the window."""
     try:
         with session_scope(hass=hass, read_only=True) as session:
             runs = read_window_runs(session, start - RUN_LOOKBACK, end)
-            written = read_context_writes(session, [context_id for entity_id, context_id, _ in runs if entity_id in wanted], start, end)
+            written = read_context_writes(session, [run.context_id for run in runs if run.entity_id in wanted], start, end)
     except SQLAlchemyError as err:
         raise _recorder_failed(err) from err
     return runs, written

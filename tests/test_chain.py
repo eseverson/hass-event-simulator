@@ -620,6 +620,24 @@ async def test_chain_reports_driven_entities_and_live_runs(hass: HomeAssistant, 
     assert [item["entity_id"] for item in result["simulated"]] == ["input_boolean.x"]
 
 
+async def test_chain_live_runs_are_only_the_runs_a_replay_starts(hass: HomeAssistant, freezer: FrozenDateTimeFactory, start: datetime):  # ruling R25
+    """At 00:05 A runs on its own trigger and calls B: both count. At 00:15 someone runs A from outside the chain (the editor's Run actions is an `automation.trigger`), and A calls B again: neither counts, since the sandbox starts neither."""
+    a = automation("a", [on("input_boolean.trigger")], [{"action": "automation.trigger", "target": {"entity_id": "automation.b"}}])
+    b = automation("b", [on("input_boolean.never")], [turn_on("input_boolean.x")])
+    await setup(hass, [a, b], input_boolean={"trigger": {}, "never": {}, "x": {}})
+    freezer.move_to(start + timedelta(minutes=5))
+    await user_turns(hass, "turn_on", "input_boolean.trigger")
+    freezer.move_to(start + timedelta(minutes=15))
+    await hass.services.async_call("automation", "trigger", {"entity_id": "automation.a"}, blocking=True)
+    await hass.async_block_till_done()
+
+    result = await chain_after_window(hass, freezer, start, "automation.a")
+
+    assert [item["entity_id"] for item in result["automations"]] == ["automation.a", "automation.b"]
+    five = (start + timedelta(minutes=5)).isoformat()
+    assert result["live_runs"] == {"automation.a": [five], "automation.b": [five]}
+
+
 async def test_chain_counts_writes_of_a_run_that_started_before_the_window(hass: HomeAssistant, freezer: FrozenDateTimeFactory, start: datetime, lights: None):
     """A's run starts five minutes before the window and waits ten, then turns light.hall on inside it: light.hall is driven, though the run is no live run of the window."""
     a = automation("a", [on("input_boolean.trigger")], [{"delay": {"minutes": 10}}, turn_on("light.hall", "light")])
