@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  accuracyView,
   adoptRecorded,
   buildChainScenario,
   buildScenario,
@@ -32,6 +33,7 @@ import {
   saveMessage,
   scenarioPayload,
   simulateSubscribeMessage,
+  soloChain,
   splitSimulatedInputs,
   timelineEdited,
   trackBadge,
@@ -594,4 +596,43 @@ test("memberOptions leaves out the members dropped from the chain, which the cha
   const options = memberOptions(chain, new Map(), null, ["automation.b"]);
   assert.deepEqual(options.map((o) => o.entity_id), ["automation.a", "automation.c"]);
   assert.deepEqual(memberOptions(chain, new Map(), null, ["automation.a"]).map((o) => o.entity_id), ["automation.a", "automation.b", "automation.c"], "the root is never dropped");
+});
+
+test("soloChain is the chain's root alone, a plain replay that keeps what the chain says of its live runs", () => {
+  const config = { alias: "A edited", triggers: [{ trigger: "state", entity_id: "binary_sensor.door" }], actions: [] };
+  const chain = {
+    automations: [
+      { entity_id: "automation.a", alias: "Hall motion", config: { alias: "A" }, edited: true, reads: ["binary_sensor.door", "sensor.lux"], reasons: [] },
+      { entity_id: "automation.b", alias: "Hall clear", config: {}, reasons: [{ kind: "reads" }] },
+    ],
+    simulated: [{ entity_id: "timer.hall", domain: "timer", config: {} }],
+    driven: [{ entity_id: "light.hall" }],
+    live_runs: { "automation.a": ["2026-01-01T08:00:00+00:00"], "automation.b": ["2026-01-01T08:05:00+00:00"] },
+    recorded: true,
+    warnings: [{ code: "chain_through_script" }],
+  };
+  const solo = soloChain(chain, "automation.a", config);
+  assert.deepEqual(solo, {
+    automations: [{ entity_id: "automation.a", alias: "Hall motion", config, edited: false, reasons: [] }],
+    simulated: [],
+    driven: [],
+    live_runs: { "automation.a": ["2026-01-01T08:00:00+00:00"] },
+    recorded: true,
+    warnings: [],
+  });
+  // No `automations` scenario: exactly the single-automation one.
+  const tracks = [{ entity_id: "binary_sensor.door", initial: { state: "off" }, events: [{ at: "2026-01-01T08:00:00Z", state: "on" }] }];
+  assert.deepEqual(buildChainScenario({ chain: solo, configs: { "automation.a": config }, start: START, end: END, tracks }), buildScenario({ automation: config, start: START, end: END, tracks }));
+  // The accuracy line stays: the root's live runs against the replay's.
+  const baseline = { runs: [{ index: 0, automation: 0, outcomeLabel: "fired", started: parseTime("2026-01-01T08:00:01Z") }], calls: [], helperStates: {} };
+  const view = accuracyView({ members: solo.automations, liveRuns: solo.live_runs, recorded: solo.recorded, baseline, start: START, end: END });
+  assert.equal(view.ok, true);
+  assert.equal(view.text, "Baseline matches what happened: 1 of 1 run.");
+});
+
+test("soloChain without a chain of this root (none yet, another one, an old backend's) is loneChain", () => {
+  assert.deepEqual(soloChain(null, "automation.a", { alias: "A" }), loneChain("automation.a", { alias: "A" }));
+  assert.deepEqual(soloChain({ automations: [{ entity_id: "automation.z" }] }, "automation.a", {}), loneChain("automation.a", {}));
+  const bare = soloChain({ automations: [{ entity_id: "automation.a" }] }, "automation.a", {});
+  assert.deepEqual(bare, loneChain("automation.a", {}), "no live runs or recorded flag to keep");
 });

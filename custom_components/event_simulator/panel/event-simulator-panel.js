@@ -913,9 +913,18 @@ export function loneChain(entityId, config, alias = entityId) {
   return { automations: [{ entity_id: entityId, alias, config, edited: false, reasons: [] }], simulated: [], driven: [], live_runs: {}, warnings: [] };
 }
 
-/* The line under the automation picker while the Chain switch is off: what turning it on would
- * add (other automations, else helpers to simulate), or null when the chain is the automation alone
- * with nothing to simulate (or there is no chain yet). */
+/* What replays with the Chain switch off: `chain`'s root alone, as a plain replay (loneChain), but keeping what the chain says of the root's live runs, so the accuracy line stays. A chain of another root, or none, gives loneChain as it is. */
+export function soloChain(chain, entityId, config) {
+  const root = asList(chain?.automations)[0];
+  if (!root || root.entity_id !== entityId) return loneChain(entityId, config);
+  const solo = loneChain(entityId, config, root.alias || entityId);
+  const runs = isObject(chain.live_runs) ? chain.live_runs[entityId] : null;
+  if (Array.isArray(runs)) solo.live_runs = { [entityId]: runs };
+  if (typeof chain.recorded === "boolean") solo.recorded = chain.recorded;
+  return solo;
+}
+
+/* The line under the automation picker while the Chain switch is off: what turning it on would add (other automations, else helpers to simulate), or null when the chain is the automation alone with nothing to simulate (or there is no chain yet). */
 export function chainHint(chain) {
   const others = asList(chain?.automations).length - 1;
   if (others >= 1) return `Sets off ${others} more automation${others === 1 ? "" : "s"}. Turn on Chain to replay them together.`;
@@ -923,11 +932,7 @@ export function chainHint(chain) {
   return "Writes helpers other automations may react to. Turn on Chain to simulate them.";
 }
 
-/* The config editor's member picker: [{entity_id, alias, edited, selected}] for each member of
- * `chain` in chain order but those in `exclude` (dropped, while the chain still lists them until it
- * is asked again; never the root). `edited` is whether `memberEdits` (a Map or Set by entity id, the
- * root's own edit under its key) has it; `selected` is the member in the editor, `cfgFor`, or the
- * root when that is null. */
+/* The config editor's member picker: [{entity_id, alias, edited, selected}] for each member of `chain` in chain order but those in `exclude` (dropped, while the chain still lists them until it is asked again; never the root). `edited` is whether `memberEdits` (a Map or Set by entity id, the root's own edit under its key) has it; `selected` is the member in the editor, `cfgFor`, or the root when that is null. */
 export function memberOptions(chain, memberEdits, cfgFor, exclude = []) {
   const members = asList(chain?.automations);
   const inEditor = cfgFor ?? members[0]?.entity_id;
@@ -1779,8 +1784,7 @@ export function readAutoRunPref(storage = globalThis.localStorage, key = AUTO_RU
   }
 }
 
-/* The remembered Chain switch, which unlike Auto-run defaults to off: most edits concern one
- * automation. Storage that is missing or throws leaves it off. */
+/* The remembered Chain switch, which unlike Auto-run defaults to off: most edits concern one automation. Storage that is missing or throws leaves it off. */
 export function readChainPref(storage = globalThis.localStorage) {
   try {
     return storage?.getItem(CHAIN_MODE_KEY) === "on";
@@ -3711,6 +3715,8 @@ class EventSimulatorPanel extends Base {
     // referenced_entities}: its live config and what its tracks are for), `_memberEdits` their
     // edits ({config, text}; the selected automation's is `_cfgDraft`), and `_cfgFor` the
     // member in the config editor (null: the selected automation).
+    // The Chain switch, off by default: off, the selected automation replays alone (soloChain), and the chain is asked for only on a new automation or window, for the hint under the picker (chainHint) and the accuracy line.
+    this._chainOn = readChainPref();
     this._chain = null;
     this._chainBusy = false; // a chain request in flight or due: replays wait for it
     this._chainError = null;
@@ -4434,13 +4440,15 @@ class EventSimulatorPanel extends Base {
       return;
     }
     const { start, end } = this._window;
+    // With Chain off it only feeds the hint and the accuracy line: no edits, no drops, no members' own configs.
+    const on = this._chainOn;
     let chain = null;
     let error = null;
     try {
-      chain = await this._hass.callWS(chainMessage(root, start, end, { configs: this._editedConfigs(), exclude: this._chainExclude }));
+      chain = await this._hass.callWS(on ? chainMessage(root, start, end, { configs: this._editedConfigs(), exclude: this._chainExclude }) : chainMessage(root, start, end));
       if (!Array.isArray(chain?.automations) || !chain.automations.length) throw new Error("The answer named no automations.");
       // What each new member references (its tracks) and its live config, once per member.
-      const fresh = chain.automations.map((a) => a.entity_id).filter((id) => id !== root && !this._members.has(id));
+      const fresh = on ? chain.automations.map((a) => a.entity_id).filter((id) => id !== root && !this._members.has(id)) : [];
       const found = await Promise.all(fresh.map((id) => this._hass.callWS({ type: "event_simulator/automation", entity_id: id }).catch(() => null)));
       if (seq !== this._chainSeq) return;
       fresh.forEach((id, i) => {
@@ -4489,7 +4497,8 @@ class EventSimulatorPanel extends Base {
    * are added and loaded; the ones it added and needs no more go, unless edited. A track
    * removed by hand stays away while the chain still wants it. */
   _syncChainTracks() {
-    const chain = this._chain;
+    // With Chain off the automation alone: the member and helper tracks the chain added go, as a dropped member's do.
+    const chain = this._replayChain();
     // Both replays' inputs (#53): an edited member's live reads stay, which the baseline replays.
     const { ids, total } = chainTrackIds(this._automation?.referenced_entities || [], chain, MAX_ENTITIES, this._liveReads);
     const wanted = new Set(ids);
@@ -4530,10 +4539,42 @@ class EventSimulatorPanel extends Base {
     return configs;
   }
 
-  /* The chain a replay runs: the one asked for, else the selected automation alone. */
+  /* The chain a replay runs: the one asked for (with Chain off, its root alone), else the selected automation alone. */
   _replayChain() {
-    if (this._chain && this._chainRoot()) return this._chain;
+    const root = this._chainRoot();
+    if (this._chain && root) return this._chainOn ? this._chain : soloChain(this._chain, root, this._runConfig());
     return loneChain(this._entityId || "automation.event_simulator_replay", this._runConfig());
+  }
+
+  /* The Chain switch: remembered per browser. The chain is asked for again (with the edits and drops when turning on), the tracks follow it, and a replay in flight, of the other mode, is dropped: the shown results go stale and replay afresh once the chain is in. */
+  _setChainOn(on) {
+    on = !!on;
+    if (on === this._chainOn) return;
+    // A member's config that does not parse would be lost from the editor (the checkbox is disabled then).
+    if (!on && this._cfgFor && this._cfgError) return this._render();
+    this._chainOn = on;
+    writeAutoRunPref(on, globalThis.localStorage, CHAIN_MODE_KEY);
+    if (!on && this._cfgFor) {
+      // Only the selected automation replays: the editor goes back to it. The member's edit is kept.
+      this._cfgFor = null;
+      this._cfgError = null;
+      this._renderConfig();
+    }
+    // Without a chain to ask for (no automation, a suggestion) the replay is the automation alone either way.
+    if (this._chainRoot()) {
+      // The chain asked for while off has none of the edits and drops: until it is asked with them, the chain section waits.
+      if (on) this._chain = null;
+      this._replays.invalidate();
+      this._scheduleChain();
+      if (!on) {
+        this._syncChainTracks();
+        this._refreshDeviceLanes();
+        this._loadCalendars();
+      }
+      this._markStale();
+    }
+    this._updateConfigStatus();
+    this._render();
   }
 
   /* The chain when its replay is interacting (more than the root, or helpers to simulate), else
@@ -5176,7 +5217,7 @@ class EventSimulatorPanel extends Base {
     this._hintSel = null;
     this._setMode("replay");
     // The edit may set off other automations than the saved one did.
-    if (real) this._scheduleChain();
+    if (real && this._chainOn) this._scheduleChain();
     const cut = this._notice;
     this._renderConfig();
     this._clearResult();
@@ -5274,7 +5315,7 @@ class EventSimulatorPanel extends Base {
     this._loadCalendars();
     if (valid && !this._cfgError) {
       this._refreshDeviceLanes();
-      this._scheduleChain(AUTO_RUN_DELAY);
+      if (this._chainOn) this._scheduleChain(AUTO_RUN_DELAY);
     }
     this._updateConfigStatus();
     this._updateConfigDiff();
@@ -5296,7 +5337,7 @@ class EventSimulatorPanel extends Base {
     this._renderConfig();
     this._markStale("config");
     this._refreshDeviceLanes();
-    this._scheduleChain();
+    if (this._chainOn) this._scheduleChain();
     this._render();
   }
 
@@ -5515,15 +5556,19 @@ class EventSimulatorPanel extends Base {
     if (!badge) return;
     // With a chain of several, the card names the member it edits (#53); the chain comes and
     // goes while the editor stays, so this is set here rather than drawn with it.
-    const named = (this._chain?.automations.length ?? 0) > 1 && this._chainRoot();
+    const named = this._chainOn && (this._chain?.automations.length ?? 0) > 1 && this._chainRoot();
     root.getElementById("cfg-title").textContent = named ? `Automation config: ${this._aliasOf(this._cfgFor ?? this._entityId)}` : "Automation config";
     const member = root.getElementById("cfg-member");
-    member.hidden = !named;
-    member.textContent = !named
-      ? ""
-      : this._cfgFor
+    // With Chain off the other members' edits wait in memory, unused (#53).
+    const waiting = !this._chainOn && this._chainRoot() ? this._memberEdits.size : 0;
+    member.hidden = !named && !waiting;
+    member.textContent = named
+      ? this._cfgFor
         ? `${this._cfgFor}, a member of the chain. An edit here changes what the replay runs for it, and the chain is worked out again with it.`
-        : `${this._entityId}, the automation you picked. Edit the others from the chain above.`;
+        : `${this._entityId}, the automation you picked. Edit the others from the chain above.`
+      : waiting
+        ? `Your edits to ${waiting === 1 ? "another automation" : `${waiting} other automations`} of the chain are kept, but not replayed while Chain is off.`
+        : "";
     const edited = this._editorEdited();
     badge.className = `chip ${this._cfgError ? "fail" : edited ? "edited" : "none"}`;
     const suggested = !this._cfgFor && this._automation?.suggested;
@@ -5742,8 +5787,8 @@ class EventSimulatorPanel extends Base {
       suggestOptions: this._mode === "suggest" ? suggestOptions(this._tolerance) : null,
       helpers: this._replayHelpers,
       lanes: this._lanes,
-      // The chain (#53): who was dropped from it, and the other members' edits.
-      chain: { excluded: this._chainExclude, configs: Object.fromEntries([...this._memberEdits].map(([id, edit]) => [id, edit.config])) },
+      // The chain (#53): who was dropped from it, and the other members' edits; none with Chain off, which replays the automation alone.
+      chain: this._chainOn ? { excluded: this._chainExclude, configs: Object.fromEntries([...this._memberEdits].map(([id, edit]) => [id, edit.config])) } : null,
     });
   }
 
@@ -5761,7 +5806,7 @@ class EventSimulatorPanel extends Base {
   }
 
   _prints() {
-    const parts = [this._entityId, this._automation, this._window.start, this._window.end, this._labels, this._mode, this._tolerance, this._replayHelpers, this._chain, this._chainEdits, this._chainExclude, ...this._tracks.flatMap((t) => [t.entity_id, t.initial, t.events, t.shift]), ...this._lanes.flatMap((l) => [l.id, l.events])];
+    const parts = [this._entityId, this._automation, this._window.start, this._window.end, this._labels, this._mode, this._tolerance, this._replayHelpers, this._chainOn, this._chain, this._chainEdits, this._chainExclude, ...this._tracks.flatMap((t) => [t.entity_id, t.initial, t.events, t.shift]), ...this._lanes.flatMap((l) => [l.id, l.events])];
     const c = this._printCache;
     if (!c || c.parts.length !== parts.length || c.parts.some((x, i) => x !== parts[i]) || c.config !== this._runConfig()) {
       const payload = this._payload();
@@ -5914,6 +5959,11 @@ class EventSimulatorPanel extends Base {
     // The chain as saved (#53): its dropped members and the other members' edits, which the first
     // chain request is asked with; one saved without is the selected automation alone.
     const savedChain = chainFromScenario(record);
+    // One that kept a chain (drops or other members' edits) replays it: Chain goes on, and stays on. One without leaves the switch as it is.
+    if (isObject(record.chain)) {
+      this._chainOn = true;
+      writeAutoRunPref(true, globalThis.localStorage, CHAIN_MODE_KEY);
+    }
     this._chainExclude = savedChain.excluded.filter((id) => id !== entityId);
     this._memberEdits = new Map(Object.entries(savedChain.configs).filter(([id]) => id !== entityId).map(([id, config]) => [id, { config, text: null }]));
     this._chainEdits++;
@@ -6180,6 +6230,9 @@ class EventSimulatorPanel extends Base {
             <label class="auto-run" title="Replay automatically after each change">
               <input type="checkbox" id="auto-run" ${this._autoRun ? "checked" : ""}> Auto-run
             </label>
+            <label class="auto-run" title="${this._cfgFor && this._cfgError ? "Fix or revert the config in the editor first" : "Replay the automations this one sets off together, with their helpers simulated"}">
+              <input type="checkbox" id="chain-mode" ${this._chainOn ? "checked" : ""} ${this._cfgFor && this._cfgError ? "disabled" : ""}> Chain
+            </label>
             <button class="${this._autoRun ? "" : "primary"}" data-action="run" ${!this._automation || this._loading || this._cfgError ? "disabled" : ""} title="Replay now, even when nothing changed">
               Run now
             </button>
@@ -6195,6 +6248,11 @@ class EventSimulatorPanel extends Base {
    * config editor) and Drop, then the dropped ones with Add back. */
   _chainHtml() {
     if (!this._chainRoot()) return "";
+    if (!this._chainOn) {
+      // Off: one quiet line when turning it on would add something (#53).
+      const hint = chainHint(this._chain);
+      return hint ? `<div class="chain-hint small muted">${esc(hint)}</div>` : "";
+    }
     const chain = this._chain;
     const busy = this._chainBusy;
     const spinner = busy ? `<span class="spinner small" aria-label="Updating the chain"></span>` : "";
@@ -6587,7 +6645,7 @@ class EventSimulatorPanel extends Base {
       // The replay with the edits (#53) fails on its own, an edit the sandbox refuses say.
       this._mode === "replay" ? this._runErrorHtml(this._after.error, "after-error", "With the edits: ") : "",
       // What working out the chain found (#53): templated targets, scripts, helper settings.
-      this._chainRoot() && this._chain?.warnings.length ? this._warningsHtml(this._chain.warnings.map(normalizeWarning), "working out the chain", "chain-warn") : "",
+      this._chainOn && this._chainRoot() && this._chain?.warnings.length ? this._warningsHtml(this._chain.warnings.map(normalizeWarning), "working out the chain", "chain-warn") : "",
       this._labelError && !this._labelSel ? `<div class="alert error" role="alert">${esc(this._labelError)}</div>` : "",
     ].join("");
     if (!this._entityId && !this._hasTimeline()) {
@@ -6825,6 +6883,8 @@ class EventSimulatorPanel extends Base {
     if (this._mode === "replay" && (this._result || this._running)) parts.push(this._resultsRows(scale));
     if (this._mode === "replay" && this._result) {
       for (const [id, states] of Object.entries(this._result.helperStates || {})) {
+        // With Chain off nothing is simulated: a result from before it went off draws no helper rows of its chain.
+        if (!this._chainOn && trackBadge(id, this._resultChain) === "simulated") continue;
         // A simulated helper with a track is drawn on it (#53).
         if (!this._simulatedStates(this._track(id))) parts.push(this._helperRow(scale, id, states));
       }
@@ -8718,6 +8778,7 @@ class EventSimulatorPanel extends Base {
     const id = ev.target.id;
     if (id === "automation") this._selectAutomation(ev.target.value);
     else if (id === "auto-run") this._setAutoRun(ev.target.checked);
+    else if (id === "chain-mode") this._setChainOn(ev.target.checked);
     else if (id === "ln-kind" && this._laneSel) this._keepLaneDraft();
     else if (id === "auto-suggest") this._setAutoSuggest(ev.target.checked);
     else if (id === "sg-kind-cond") this._setKindFilter({ conditions: ev.target.checked });
@@ -9143,6 +9204,7 @@ class EventSimulatorPanel extends Base {
       .chain { flex: 1 1 100%; min-width: 0; border-top: 1px solid var(--divider-color); padding-top: 10px; }
       .chain > summary { cursor: pointer; }
       .chain-wait { display: flex; align-items: center; gap: 8px; }
+      .chain-hint { flex: 1 1 100%; min-width: 0; }
       .chain-error { margin-top: 6px; }
       .chain-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
       .chain-list .member { padding: 6px 10px; border-radius: 6px; background: var(--secondary-background-color); border-left: 3px solid transparent; min-width: 0; }

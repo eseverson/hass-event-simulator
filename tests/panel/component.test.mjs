@@ -62,3 +62,103 @@ test("leaving Replay mode takes the editor back to the selected automation (item
   assert.equal(p._cfgFor, null, "Suggest mode has no chain, so a member's YAML must not show as the root's");
   assert.ok(p.counts.renderConfig > 0);
 });
+
+// ---- the Chain switch (#53) ------------------------------------------------------
+
+const CHAIN_MODE_KEY = panelModule.CHAIN_MODE_KEY;
+
+/* The panel above with Chain on, its chain also simulating timer.hall, and a track for the selected automation's own entity plus the ones the chain added; replays are sent to `sent`. */
+function chainPanel() {
+  const p = panel();
+  p._chainOn = true;
+  p._loadHistory = async () => {};
+  p._automation.referenced_entities = ["binary_sensor.door"];
+  p._chain = { ...p._chain, simulated: [{ entity_id: "timer.hall", domain: "timer", config: {}, written_by: ["automation.a"] }] };
+  p._tracks = ["binary_sensor.door", "timer.hall", "automation.a", "automation.b"].map((entity_id, i) => ({ entity_id, initial: { entity_id, state: "off", attributes: {} }, events: [], ...(i ? { fromChain: true } : {}) }));
+  p._chainWanted = new Set(p._tracks.map((t) => t.entity_id));
+  p.sent = [];
+  p._hass = { connection: { subscribeMessage: (cb, message) => (p.sent.push(message), Promise.resolve(() => {})) } };
+  return p;
+}
+
+const dispose = (p) => {
+  p._replays.dispose();
+  p._suggestScheduler.dispose();
+};
+
+test("turning Chain off replays the selected automation alone at once, and turning it on brings the members' edits and drops back (review focus 1)", () => {
+  const p = chainPanel();
+  const edit = { ...CFG_B, alias: "B edited" };
+  p._memberEdits.set("automation.b", { config: edit, text: "" });
+  p._chainExclude = ["automation.c"];
+  p._setChainOn(false);
+  assert.equal(p._chainOn, false);
+  assert.equal(p._cfgFor, null, "the editor goes back to the selected automation");
+  assert.deepEqual(p._tracks.map((t) => t.entity_id), ["binary_sensor.door"], "the member and helper tracks the chain added go");
+  p._startReplay("baseline", 1, { forced: true });
+  const plain = p.sent.at(-1).scenario;
+  assert.deepEqual(plain.automation, CFG_A);
+  assert.equal(plain.automations, undefined, "no automations scenario");
+  assert.equal(plain.interacting, undefined);
+  assert.equal(p._replays.edited, false, "a member's edit is not replayed while off");
+  assert.equal(p._payload("x").chain, undefined, "and saving keeps no chain");
+  assert.deepEqual(p._memberEdits.get("automation.b").config, edit, "the edit stays in memory");
+  assert.deepEqual(p._chainExclude, ["automation.c"]);
+
+  p._setChainOn(true);
+  assert.equal(p._chain, null, "the chain is asked for again, with the edits and drops");
+  assert.ok(p.counts.scheduleChain >= 2);
+  // The chain is in again.
+  p._chain = chainPanel()._chain;
+  p._syncChainTracks();
+  assert.deepEqual(p._tracks.map((t) => t.entity_id), ["binary_sensor.door", "timer.hall", "automation.a", "automation.b"], "its tracks come back");
+  p._markStale();
+  assert.equal(p._replays.edited, true);
+  p._startReplay("after", 2, { forced: true });
+  assert.deepEqual(p.sent.at(-1).scenario.automations, [CFG_A, edit], "the member's edit replays again");
+  assert.deepEqual(p._payload("x").chain, { excluded: ["automation.c"], configs: { "automation.b": edit } });
+  dispose(p);
+});
+
+test("toggling Chain drops the replay in flight, so its result, of the other mode, never lands (review focus 2)", () => {
+  for (const on of [false, true]) {
+    const p = chainPanel();
+    p._chainOn = !on;
+    p._replays.setReady(true);
+    p._replays.runNow();
+    const replay = p._inflight.baseline;
+    assert.ok(replay, "a replay is in flight");
+    p._setChainOn(on);
+    assert.equal(replay.done, true, "it is abandoned");
+    p._onReplayEvent(replay, { result: { runs: [], calls: [] } });
+    assert.equal(p._result, null, "its answer does not land");
+    assert.equal(p._replays.baseline.dirty, true, "and a fresh replay is due");
+    dispose(p);
+  }
+});
+
+test("a saved scenario turns Chain on only when it kept a chain; one without leaves the switch as it is (review focus 3)", async () => {
+  const map = new Map();
+  globalThis.localStorage = { getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, String(v)) };
+  try {
+    const record = { scenario_id: "s1", name: "S", automation_entity_id: "automation.a", automation: CFG_A, start: "2026-01-01T00:00:00Z", end: "2026-01-02T00:00:00Z", entity_ids: [], initial_states: {}, events: [] };
+    const loaded = async (rec, on) => {
+      const p = panel();
+      p._chainOn = on;
+      p._hass = { callWS: async (msg) => (msg.type === "event_simulator/scenarios/get" ? rec : { config: CFG_A, referenced_entities: [] }) };
+      p._fetchHistory = async () => new Map();
+      await p._loadScenario("s1", true);
+      dispose(p);
+      return p;
+    };
+    assert.equal((await loaded(record, true))._chainOn, true, "on stays on");
+    assert.equal((await loaded(record, false))._chainOn, false, "off stays off");
+    assert.equal(map.has(CHAIN_MODE_KEY), false, "neither is written");
+    const p = await loaded({ ...record, chain: { excluded: ["automation.c"] } }, false);
+    assert.equal(p._chainOn, true, "a kept chain turns it on");
+    assert.equal(map.get(CHAIN_MODE_KEY), "on", "and remembers it");
+    assert.deepEqual(p._chainExclude, ["automation.c"]);
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
