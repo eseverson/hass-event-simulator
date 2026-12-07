@@ -730,6 +730,124 @@ export function buildScenario({ automation, start, end, tracks, busEvents = [], 
   return scenario;
 }
 
+// ---- interacting automations: what the chain replays (#53) -------------------
+
+/* The `event_simulator/chain` message: the automations that interact with `entityId` in the window. */
+export function chainMessage(entityId, start, end, { configs = {}, exclude = [] } = {}) {
+  return {
+    type: "event_simulator/chain",
+    entity_id: entityId,
+    start: new Date(start).toISOString(),
+    end: new Date(end).toISOString(),
+    ...(Object.keys(configs).length ? { configs } : {}),
+    ...(exclude.length ? { exclude: [...exclude] } : {}),
+  };
+}
+
+const chainMembers = (chain) => new Set((chain?.automations || []).map((a) => a.entity_id));
+const simulatedIds = (chain) => new Set((chain?.simulated || []).map((s) => s.entity_id));
+
+/* True when the sandbox recreates this recorded change itself, so it is not replayed. An
+ * automation's run is recreated when the automation is a chain member, it started inside the
+ * window, and it ran on its own trigger or was called by a member (the sandbox runs only
+ * members). A change nobody made (`none`) is recreated on a simulated timer going `idle`, the
+ * timer finishing by itself; `state` is the new state. A person's change is never recreated. */
+export function isRecreated(origin, entityId, chain, start, state = null) {
+  if (!origin) return false;
+  const members = chainMembers(chain);
+  if (origin.kind === "automation") {
+    if (!members.has(origin.entity_id)) return false;
+    if (!(parseTime(origin.run_started) >= start)) return false;
+    return Boolean(origin.own_trigger) || members.has(origin.called_by);
+  }
+  if (origin.kind === "none") {
+    return state === "idle" && String(entityId).startsWith("timer.") && simulatedIds(chain).has(entityId);
+  }
+  return false;
+}
+
+/* Splits the recorded tracks for an interacting replay. A simulated entity's track leaves
+ * `tracks`: its recreated events go to `dropped[entity_id]`, the rest to `inputs` for the
+ * sandbox to apply as service calls (`user_id` from a person's origin). A chain automation's
+ * recreated events move to `dropped` and the rest stay. Every other track is untouched. */
+export function splitSimulatedInputs(tracks, chain, start) {
+  const simulated = simulatedIds(chain);
+  const members = chainMembers(chain);
+  const out = [];
+  const inputs = [];
+  const dropped = {};
+  for (const track of tracks) {
+    const id = track.entity_id;
+    const isSimulated = simulated.has(id);
+    if (!isSimulated && !members.has(id)) {
+      out.push(track);
+      continue;
+    }
+    const kept = [];
+    for (const ev of track.events) {
+      if (isRecreated(ev.origin, id, chain, start, ev.state)) (dropped[id] ||= []).push(ev);
+      else if (isSimulated) {
+        const input = { at: ev.at, entity_id: id, state: ev.state, attributes: ev.attributes ?? {} };
+        if (ev.origin?.kind === "user") input.user_id = ev.origin.user_id;
+        inputs.push(input);
+      } else kept.push(ev);
+    }
+    if (!isSimulated) out.push({ ...track, events: kept });
+  }
+  inputs.sort((a, b) => parseTime(a.at) - parseTime(b.at));
+  return { tracks: out, inputs, dropped };
+}
+
+/* The recorded bus events the sandbox does not recreate: every `timer.*` of a simulated timer
+ * (kept inputs run real timer calls, which fire these) and the ones a recreated run fired. */
+export function filterRecreatedBusEvents(busEvents, chain, start) {
+  const simulated = simulatedIds(chain);
+  return (busEvents || []).filter((ev) => {
+    if (String(ev.event_type).startsWith("timer.") && simulated.has(ev.data?.entity_id)) return false;
+    return !isRecreated(ev.origin, null, chain, start);
+  });
+}
+
+/* The scenario for an interacting replay: `automations` in chain order (an edited config in
+ * `configs` over the live one), the simulated helpers, and the recorded changes of them that
+ * are kept as `simulated_inputs`. A helper's window-start state stays in `initial_states` (the
+ * engine takes it out to restore the helper) but its events never go in `events`. A chain of
+ * only its root is exactly `buildScenario` (spec goal 7). */
+export function buildChainScenario({ chain, configs = {}, start, end, tracks, busEvents = [], calendars = {}, lanes = null }) {
+  const members = chain.automations;
+  const configOf = (a) => configs[a.entity_id] ?? a.config;
+  if (members.length === 1 && !(chain.simulated || []).length) {
+    return buildScenario({ automation: configOf(members[0]), start, end, tracks, busEvents, calendars, lanes });
+  }
+  const automations = members.map(configOf);
+  const split = splitSimulatedInputs(tracks, chain, start);
+  const simulated = simulatedIds(chain);
+  const initials = tracks.filter((t) => simulated.has(t.entity_id) && t.initial).map((t) => ({ entity_id: t.entity_id, initial: t.initial, events: [] }));
+  const bus = filterRecreatedBusEvents(busEvents, chain, start);
+  let types = new Set();
+  const named = new Set();
+  for (const config of automations) {
+    const found = eventTriggerTypes(config);
+    if (found === null || types === null) types = null;
+    else for (const t of found) types.add(t);
+    for (const id of calendarTriggerEntities(config)) named.add(id);
+  }
+  // buildScenario reads one automation's triggers; the chain's bus events and calendars are the union over its members.
+  const scenario = buildScenario({ automation: automations[0], start, end, tracks: [...split.tracks, ...initials], busEvents: [], calendars: {}, lanes });
+  delete scenario.automation;
+  if (!lanes) {
+    const wanted = busEventsFor(bus, types, start, end);
+    if (wanted.length) scenario.bus_events = wanted;
+  }
+  const served = Object.fromEntries(Object.entries(calendars || {}).filter(([id]) => named.has(id)));
+  if (Object.keys(served).length) scenario.calendars = served;
+  scenario.automations = automations;
+  scenario.interacting = true;
+  scenario.simulated = chain.simulated.map(({ entity_id, domain, config }) => ({ entity_id, domain, config }));
+  scenario.simulated_inputs = split.inputs;
+  return scenario;
+}
+
 /* The calendars an automation's calendar triggers read: `trigger: calendar` (or the legacy
  * `platform: calendar`) by `entity_id`, and `calendar.event_started` / `event_ended` by their
  * target's `entity_id`, as a Set. */
