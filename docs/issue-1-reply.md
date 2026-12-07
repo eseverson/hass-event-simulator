@@ -4,7 +4,7 @@ For the repo owner to review and post. Not posted.
 
 ---
 
-Thanks for the detailed write-up. This is now on the `feat/interacting-automations` branch.
+Thanks for the detailed write-up. This is now on `main`.
 
 Tick **Chain** next to Auto-run and pick an automation. The panel finds the automations it sets off through helpers, timers, events and `automation.*` calls, and replays them together. The helpers they write (`timer`, `input_*`, `counter`) run as Home Assistant's own integrations in the sandbox, so B reacts to the simulated `timer.finished`, not the recorded one. Edit any automation in the chain and you get a before/after comparison on the same timeline. With no edits, the replay is checked against what actually happened, so you know whether to trust it.
 
