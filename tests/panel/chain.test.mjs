@@ -564,7 +564,7 @@ test("chainHint counts the other automations, singular and plural, and names hel
   const c = { entity_id: "automation.c" };
   assert.equal(chainHint({ automations: [a, b], simulated: [] }), "Sets off 1 more automation. Turn on Chain to replay them together.");
   assert.equal(chainHint({ automations: [a, b, c], simulated: [{ entity_id: "timer.hall" }] }), "Sets off 2 more automations. Turn on Chain to replay them together.");
-  assert.equal(chainHint({ automations: [a], simulated: [{ entity_id: "timer.hall" }] }), "Writes helpers other automations may react to. Turn on Chain to simulate them.");
+  assert.equal(chainHint({ automations: [a], simulated: [{ entity_id: "timer.hall" }] }), "Writes helpers. Turn on Chain to simulate them.");
 });
 
 test("memberOptions lists the members in chain order, the one in the editor selected and the edited ones marked", () => {

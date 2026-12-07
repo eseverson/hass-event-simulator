@@ -930,7 +930,7 @@ export function chainHint(chain) {
   const others = asList(chain?.automations).length - 1;
   if (others >= 1) return `Sets off ${others} more automation${others === 1 ? "" : "s"}. Turn on Chain to replay them together.`;
   if (!chain || !asList(chain.simulated).length) return null;
-  return "Writes helpers other automations may react to. Turn on Chain to simulate them.";
+  return "Writes helpers. Turn on Chain to simulate them.";
 }
 
 /* The config editor's member picker: [{entity_id, alias, edited, selected}] for each member of `chain` in chain order but those in `exclude` (dropped, while the chain still lists them until it is asked again; never the root). `edited` is whether `memberEdits` (a Map or Set by entity id, the root's own edit under its key) has it; `selected` is the member in the editor, `cfgFor`, or the root when that is null. */
@@ -5572,7 +5572,7 @@ class EventSimulatorPanel extends Base {
         ? `${this._cfgFor}, a member of the chain. An edit here changes what the replay runs for it, and the chain is worked out again with it.`
         : `${this._entityId}, the automation you picked. Switch to another automation of the chain with Editing above.`
       : waiting
-        ? `Your edits to ${waiting === 1 ? "another automation" : `${waiting} other automations`} of the chain are kept, but not replayed while Chain is off.`
+        ? `Your edits to ${waiting === 1 ? "another automation" : `${waiting} other automations`} of the chain are kept, but while Chain is off they are not replayed, and saving does not keep them.`
         : "";
     this._updateMemberPick();
     const edited = this._editorEdited();
@@ -6605,7 +6605,8 @@ class EventSimulatorPanel extends Base {
   _runHint() {
     if (this._replays.after.running) return this._replays.baseline.running ? "Replaying the window as the automations are and with the edits…" : "Replaying the window with the edits…";
     if (this._running) return "Replaying the window in the sandbox…";
-    if (this._chainBusy && this._mode === "replay") return "Finding the automations this one sets off…";
+    // With Chain off the request is only for the hint, the accuracy line and what an edit reads: nothing to name.
+    if (this._chainBusy && this._mode === "replay") return this._chainOn ? "Finding the automations this one sets off…" : "Loading…";
     const owed = this._resultStale || !this._result || this._after.stale || (this._replays.edited && !this._after.result);
     if (!this._autoRun && this._automation && owed) {
       if (this._cfgError) return "The edited automation config does not parse; fix it or revert it below.";
@@ -8993,7 +8994,7 @@ class EventSimulatorPanel extends Base {
       .auto-run { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
       .updating { opacity: .55; transition: opacity .2s; }
       .tl-group { margin: 12px 0 0; padding: 0 0 2px; border-bottom: 1px solid var(--divider-color); color: var(--secondary-text-color); font-size: 0.75em; font-weight: 500; letter-spacing: .06em; text-transform: uppercase; }
-      .row.automation { padding: 2px 0 4px; border-radius: 6px; background: var(--secondary-background-color); background: color-mix(in srgb, var(--primary-color) 8%, var(--card-background-color, #fff)); }
+      .row.automation { padding: 2px 0 4px; border-radius: 6px; background: color-mix(in srgb, var(--primary-color) 8%, var(--card-background-color, #fff)); }
       .row.automation .track-head { padding-left: 6px; padding-right: 6px; }
       .row.automation svg.results { background: color-mix(in srgb, var(--primary-color) 5%, var(--secondary-background-color, #f5f5f5)); }
       .auto-icon { flex: none; align-self: center; margin-right: -4px; fill: currentColor; color: var(--primary-color); }
