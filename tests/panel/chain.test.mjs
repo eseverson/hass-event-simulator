@@ -613,7 +613,7 @@ test("soloChain is the chain's root alone, a plain replay that keeps what the ch
   };
   const solo = soloChain(chain, "automation.a", config);
   assert.deepEqual(solo, {
-    automations: [{ entity_id: "automation.a", alias: "Hall motion", config, edited: false, reasons: [] }],
+    automations: [{ entity_id: "automation.a", alias: "Hall motion", config, edited: true, reads: ["binary_sensor.door", "sensor.lux"], reasons: [] }],
     simulated: [],
     driven: [],
     live_runs: { "automation.a": ["2026-01-01T08:00:00+00:00"] },
@@ -623,6 +623,10 @@ test("soloChain is the chain's root alone, a plain replay that keeps what the ch
   // No `automations` scenario: exactly the single-automation one.
   const tracks = [{ entity_id: "binary_sensor.door", initial: { state: "off" }, events: [{ at: "2026-01-01T08:00:00Z", state: "on" }] }];
   assert.deepEqual(buildChainScenario({ chain: solo, configs: { "automation.a": config }, start: START, end: END, tracks }), buildScenario({ automation: config, start: START, end: END, tracks }));
+  // An edit to the root keeps what it reads (ruling R3), and nothing of the other members or helpers.
+  assert.deepEqual(chainTrackIds(["binary_sensor.door"], solo, 50).ids, ["binary_sensor.door", "sensor.lux"]);
+  const unedited = soloChain({ ...chain, automations: [{ ...chain.automations[0], edited: false }, chain.automations[1]] }, "automation.a", config);
+  assert.deepEqual(unedited.automations[0], { entity_id: "automation.a", alias: "Hall motion", config, edited: false, reasons: [] });
   // The accuracy line stays: the root's live runs against the replay's.
   const baseline = { runs: [{ index: 0, automation: 0, outcomeLabel: "fired", started: parseTime("2026-01-01T08:00:01Z") }], calls: [], helperStates: {} };
   const view = accuracyView({ members: solo.automations, liveRuns: solo.live_runs, recorded: solo.recorded, baseline, start: START, end: END });

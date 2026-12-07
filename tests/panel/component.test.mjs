@@ -196,3 +196,37 @@ test("the config editor's member picker lists the current members only, and pick
   assert.equal(els["cfg-pick"].hidden, true);
   dispose(p);
 });
+
+test("with Chain off an edit to the root asks for the chain again with only its config, so what the edit reads gets a track; a member's edit asks nothing (ruling R3)", async () => {
+  const p = panel();
+  p._loadHistory = async () => {};
+  p._automation.referenced_entities = ["binary_sensor.door"];
+  p._tracks = [{ entity_id: "binary_sensor.door", initial: null, events: [] }];
+  const asked = [];
+  p._scheduleChain = (delay = 0) => asked.push(delay);
+  // A member left in the editor (from Chain on): its edit is kept, never asked about.
+  p._onConfigValue({ ...CFG_B, alias: "B edited" }, true);
+  assert.deepEqual(asked, [], "a member's edit schedules nothing");
+  assert.equal(p._memberEdits.has("automation.b"), true);
+  p._cfgFor = null;
+  p._chainExclude = ["automation.c"];
+  const { start, end } = p._window;
+  const sent = [];
+  const answer = (edited) => ({ automations: [{ entity_id: "automation.a", alias: "A", config: CFG_A, edited, reads: edited ? ["binary_sensor.window"] : ["binary_sensor.door"], reasons: [] }], simulated: [], live_runs: { "automation.a": [] } });
+  p._hass = { callWS: async (msg) => (sent.push(msg), msg.type === "event_simulator/chain" ? answer(!!msg.configs) : null) };
+  // Without an edit the request is the bare one: no configs, no drops.
+  p._chainSeq = 1;
+  await p._fetchChain(1);
+  assert.deepEqual(sent, [panelModule.chainMessage("automation.a", start, end)]);
+  assert.equal("exclude" in sent[0], false);
+  // An edit to the root asks again once the typing pauses, with that edit alone.
+  const edit = { ...CFG_A, triggers: [{ trigger: "state", entity_id: "binary_sensor.window" }] };
+  p._onConfigValue(edit, true);
+  assert.deepEqual(asked, [panelModule.AUTO_RUN_DELAY]);
+  p._chainSeq = 2;
+  await p._fetchChain(2);
+  assert.deepEqual(sent.at(-1), panelModule.chainMessage("automation.a", start, end, { configs: { "automation.a": edit } }), "the root's edit only: no member edits, no drops");
+  assert.equal(sent.length, 2, "and no member is loaded");
+  assert.deepEqual(p._tracks.map((t) => t.entity_id), ["binary_sensor.door", "binary_sensor.window"], "what the edit reads gets a track");
+  dispose(p);
+});

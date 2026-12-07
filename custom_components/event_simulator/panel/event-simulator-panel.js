@@ -913,11 +913,12 @@ export function loneChain(entityId, config, alias = entityId) {
   return { automations: [{ entity_id: entityId, alias, config, edited: false, reasons: [] }], simulated: [], driven: [], live_runs: {}, warnings: [] };
 }
 
-/* What replays with the Chain switch off: `chain`'s root alone, as a plain replay (loneChain), but keeping what the chain says of the root's live runs, so the accuracy line stays. A chain of another root, or none, gives loneChain as it is. */
+/* What replays with the Chain switch off: `chain`'s root alone, as a plain replay (loneChain), but keeping what the chain says of the root's live runs, so the accuracy line stays, and, when the root is edited, what the edit reads, so it gets tracks (ruling R3). A chain of another root, or none, gives loneChain as it is. */
 export function soloChain(chain, entityId, config) {
   const root = asList(chain?.automations)[0];
   if (!root || root.entity_id !== entityId) return loneChain(entityId, config);
   const solo = loneChain(entityId, config, root.alias || entityId);
+  if (root.edited) Object.assign(solo.automations[0], { edited: true, reads: asList(root.reads) });
   const runs = isObject(chain.live_runs) ? chain.live_runs[entityId] : null;
   if (Array.isArray(runs)) solo.live_runs = { [entityId]: runs };
   if (typeof chain.recorded === "boolean") solo.recorded = chain.recorded;
@@ -3716,7 +3717,7 @@ class EventSimulatorPanel extends Base {
     // referenced_entities}: its live config and what its tracks are for), `_memberEdits` their
     // edits ({config, text}; the selected automation's is `_cfgDraft`), and `_cfgFor` the
     // member in the config editor (null: the selected automation).
-    // The Chain switch, off by default: off, the selected automation replays alone (soloChain), and the chain is asked for only on a new automation or window, for the hint under the picker (chainHint) and the accuracy line.
+    // The Chain switch, off by default: off, the selected automation replays alone (soloChain), and the chain is asked for only on a new automation or window, for the hint under the picker (chainHint) and the accuracy line, and on an edit to the selected automation, for what the edit reads (ruling R3).
     this._chainOn = readChainPref();
     this._chain = null;
     this._chainBusy = false; // a chain request in flight or due: replays wait for it
@@ -4441,12 +4442,13 @@ class EventSimulatorPanel extends Base {
       return;
     }
     const { start, end } = this._window;
-    // With Chain off it only feeds the hint and the accuracy line: no edits, no drops, no members' own configs.
+    // With Chain off it feeds the hint, the accuracy line and the tracks for what an edit to the root reads: the root's edit only, no members' edits, no drops, no members' own configs (ruling R3).
     const on = this._chainOn;
+    const rootEdit = this._cfgDraft !== null ? { [root]: this._cfgDraft } : {};
     let chain = null;
     let error = null;
     try {
-      chain = await this._hass.callWS(on ? chainMessage(root, start, end, { configs: this._editedConfigs(), exclude: this._chainExclude }) : chainMessage(root, start, end));
+      chain = await this._hass.callWS(on ? chainMessage(root, start, end, { configs: this._editedConfigs(), exclude: this._chainExclude }) : chainMessage(root, start, end, { configs: rootEdit }));
       if (!Array.isArray(chain?.automations) || !chain.automations.length) throw new Error("The answer named no automations.");
       // What each new member references (its tracks) and its live config, once per member.
       const fresh = on ? chain.automations.map((a) => a.entity_id).filter((id) => id !== root && !this._members.has(id)) : [];
@@ -5218,7 +5220,7 @@ class EventSimulatorPanel extends Base {
     this._hintSel = null;
     this._setMode("replay");
     // The edit may set off other automations than the saved one did.
-    if (real && this._chainOn) this._scheduleChain();
+    if (real) this._scheduleChain();
     const cut = this._notice;
     this._renderConfig();
     this._clearResult();
@@ -5316,7 +5318,8 @@ class EventSimulatorPanel extends Base {
     this._loadCalendars();
     if (valid && !this._cfgError) {
       this._refreshDeviceLanes();
-      if (this._chainOn) this._scheduleChain(AUTO_RUN_DELAY);
+      // With Chain off only the selected automation's edit is asked about, for what it reads (ruling R3).
+      if (this._chainOn || !this._cfgFor) this._scheduleChain(AUTO_RUN_DELAY);
     }
     this._updateConfigStatus();
     this._updateConfigDiff();
@@ -5338,7 +5341,7 @@ class EventSimulatorPanel extends Base {
     this._renderConfig();
     this._markStale("config");
     this._refreshDeviceLanes();
-    if (this._chainOn) this._scheduleChain();
+    this._scheduleChain();
     this._render();
   }
 
