@@ -247,6 +247,20 @@ CASES: dict[str, dict[str, Any]] = {
         initial_states={PIR: {"state": "off"}, DOOR: {"state": "off"}, PRESENCE: {"state": "off"}},
         events=[change(60, PIR, "on"), change(120, DOOR, "on")],
     ),
+    # `timer` has no `turn_off`: live, the generic handler skips the timer and the run goes on.
+    "generic_without_service": interacting(
+        [
+            {
+                "id": "a",
+                "alias": "A all off",
+                "triggers": [{"trigger": "state", "entity_id": PIR, "to": "on"}],
+                "actions": [{"action": "homeassistant.turn_off", "target": {"entity_id": [PRESENCE, TIMER]}}, {"action": "light.turn_on", "target": {"entity_id": LIGHT}}],
+            }
+        ],
+        SIMULATED,
+        initial_states={PIR: {"state": "off"}, PRESENCE: {"state": "on"}, TIMER: timer_state("idle")},
+        events=[change(60, PIR, "on")],
+    ),
     "turns_itself_off": interacting(
         [
             {
@@ -399,6 +413,20 @@ def test_homeassistant_turn_on_executes_when_it_targets_a_simulated_entity(resul
         (at(120), 0, "homeassistant.turn_off", False, False),
     ]
     assert states(result, PRESENCE) == ["off", "on"]
+
+
+def test_a_nested_call_to_a_service_the_helper_lacks_is_only_recorded(results):
+    result = results["generic_without_service"]
+    assert result["error"] is None, result["error"]
+    assert [(ts(run["started"]), run["outcome"]) for run in result["runs"]] == [(at(60), "fired")]
+    shape = sorted((f"{call['domain']}.{call['service']}", call["executed"], call.get("nested", False)) for call in result["service_calls"])
+    assert shape == [
+        ("homeassistant.turn_off", True, False),
+        ("input_boolean.turn_off", True, True),
+        ("light.turn_on", False, False),
+        ("timer.turn_off", False, True),
+    ]
+    assert states(result, PRESENCE) == ["on", "off"]
 
 
 def test_an_automation_turning_itself_off_is_turned_off(results):
