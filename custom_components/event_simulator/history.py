@@ -693,8 +693,10 @@ def async_registry_snapshot(
         "areas": [area for area in _saved(area_reg)["areas"] if area["id"] in area_ids],
         "floors": [floor for floor in _saved(floor_reg)["floors"] if floor["floor_id"] in floor_ids],
         "labels": [label for label in _saved(label_reg)["labels"] if label["label_id"] in label_ids],
+        # A disabled entry says so: from 2026.11 the sandbox's entity registry derives its entities' `disabled_by` from it on load.
         "config_entries": [
             {"entry_id": entry.entry_id, "domain": entry.domain, "title": entry.title}
+            | ({"disabled_by": entry.disabled_by.value} if entry.disabled_by else {})
             for entry_id in sorted(entry_ids)
             if (entry := hass.config_entries.async_get_entry(entry_id)) is not None
         ],

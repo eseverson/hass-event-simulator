@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from .harness import MockConfigEntry
 
+from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import (
     area_registry as ar,
@@ -111,6 +112,30 @@ async def test_registry_templates_see_the_snapshot(hass: HomeAssistant, registri
         "|Hue bridge"
     )
     assert "registry_truncated" not in [warning["code"] for warning in result["warnings"]]
+
+
+async def test_config_entries_keep_their_enabled_state(hass: HomeAssistant, registries):
+    """Config entry stubs never set up, yet the entities of an enabled entry stay enabled and those of a disabled one disabled: from 2026.11 the entity registry derives `disabled_by` from the entry on load."""
+    off = MockConfigEntry(domain="hue", title="Old bridge")
+    off.add_to_hass(hass)
+    old = dr.async_get(hass).async_get_or_create(config_entry_id=off.entry_id, identifiers={("hue", "old1")}, name="Old plug")
+    er.async_get(hass).async_get_or_create("switch", "hue", "old1", config_entry=off, device_id=old.id, suggested_object_id="old_plug")
+    er.async_get(hass).async_get_or_create("switch", "hue", "old2", config_entry=off, suggested_object_id="old_socket")
+    await hass.config_entries.async_set_disabled_by(off.entry_id, config_entries.ConfigEntryDisabler.USER)
+    template = "{{ device_entities(device_id('switch.fridge')) }}|{{ device_entities('" + old.id + "') }}|{{ states('switch.fridge') }}|{{ states('switch.old_socket') }}"
+    result = await replay(
+        hass,
+        {
+            "triggers": [{"trigger": "state", "entity_id": "binary_sensor.hall_motion", "to": "on"}],
+            "actions": [{"action": "notify.notify", "data": {"message": template}}],
+        },
+        ["binary_sensor.hall_motion", "switch.fridge", "switch.old_plug", "switch.old_socket"],
+        initial_states={"binary_sensor.hall_motion": {"state": "off", "attributes": MOTION}},
+        events=MOTION_EVENTS,
+    )
+    assert result["error"] is None, result["error"]
+    # Registered without a state: the fridge plug gets the `unavailable` placeholder, as live HA gives an entity whose integration did not load; a disabled entity, with no device to disable it too, gets none.
+    assert result["service_calls"][0]["data"]["message"] == "['switch.fridge']|[]|unavailable|unknown"
 
 
 async def test_binary_sensor_device_trigger_replays(hass: HomeAssistant, registries):
