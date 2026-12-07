@@ -881,8 +881,8 @@ export function loneChain(entityId, config, alias = entityId) {
 }
 
 /* What a track is in the replay: "simulated" (a helper the chain writes, run in the sandbox),
- * "stale" (`stale`, a Set or list, has it: its history came from the automations being
- * changed) or "replayed" (its recorded history, as it happened). */
+ * "stale" (`stale`, a Set or list, has it: see chainStale, a chain automation reads it and its
+ * history came from automations being changed) or "replayed" (its recorded history, as it happened). */
 export function trackBadge(entityId, chain, stale = null) {
   if (simulatedIds(chain).has(entityId)) return "simulated";
   const isStale = stale instanceof Set ? stale.has(entityId) : asList(stale).includes(entityId);
@@ -7148,7 +7148,7 @@ class EventSimulatorPanel extends Base {
   /* The chain's badge on a track (#53): what the replay does with it. */
   _badgeHtml(badge) {
     if (badge === "simulated") return `<span class="chip sim" title="A helper the chain writes: it runs in the sandbox, which draws its states here over the recorded ones (faint, below). Recorded changes the chain makes itself are left out (dashed); the others are kept and made as dashboard calls.">simulated</span>`;
-    if (badge === "stale") return `<span class="chip stale-chip" title="Its recorded history came from the automations being changed">stale</span>`;
+    if (badge === "stale") return `<span class="chip stale-chip" title="A chain automation reads this, and its recorded history came from automations being changed, so the edit may not match it">stale</span>`;
     return `<span class="chip none" title="Its recorded history replays as it happened">replayed</span>`;
   }
 
@@ -7207,7 +7207,7 @@ class EventSimulatorPanel extends Base {
           ${this._shiftChip(shifting ? view : track, shifting)}
           <span class="meta">${meta}</span>
           <button class="icon" data-action="remove-track" data-entity="${esc(track.entity_id)}" title="Remove track" aria-label="Remove ${esc(track.entity_id)}">×</button>
-          ${badge === "stale" ? `<span class="small stale-note">Its recorded history came from the automations being changed, which call it differently after the edit: what it did next in the replay may not have happened.</span>` : ""}
+          ${badge === "stale" ? `<span class="small stale-note">A chain automation reads this, and its recorded history came from automations being changed, which call it differently after the edit: that history may not match the edit.</span>` : ""}
         </div>
         <svg class="track${track.edited ? " is-edited" : ""}${shifting ? " shifting" : ""}" data-row="track" data-entity="${esc(track.entity_id)}" width="${scale.width}" height="${height}">
           ${this._hatch(`h-${hashString(track.entity_id)}`)}
