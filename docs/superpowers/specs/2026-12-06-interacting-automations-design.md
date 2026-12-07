@@ -1,5 +1,7 @@
 # Interacting automations — design
 
+**Status: implemented on 2026-12-07, branch `feat/interacting-automations`** (Forgejo #53). The design below is as decided; where the build differs, see [Deviations during the build](#deviations-during-the-build).
+
 Decisions made with the user on 2026-12-06, prompted by GitHub issue #1 ("replay multiple interacting automations, with helpers and timers simulated", from an outside user). The issue proposes a hand-picked set of automations and a per-scenario list of domains to execute; the user chose a redesign from first principles instead, recorded here. Layout A (the comparison lives in the main view) and approach 1 (helpers rebuilt from live state) were chosen by the user.
 
 ## Why
@@ -138,3 +140,25 @@ A saved scenario keeps the root, the excluded automations and each edited chain 
 - Static extraction details for writes (which action keys carry targets beyond the common ones; `homeassistant.turn_on`/`turn_off`/`toggle` targeting helpers count as writes of those helpers; in the engine such a call executes when it targets a simulated entity, and the per-domain calls its handler makes go through the same execute-or-record rule, marked as nested so the result does not count them twice).
 - Visual details of the before/after lanes, track badges, ghosts and the accuracy summary, within the existing panel style.
 - Order of the build, as long as each step leaves today's behavior intact.
+
+## Deviations during the build
+
+Rulings that changed or refined what this spec says (numbers from the build ledger).
+
+- R5: a timer that was active at the window start but whose `finishes_at` is already past goes idle at the start, and no chain automation reacts to that finish (live HA misses it the same way after a restart).
+- R6: `homeassistant.turn_on/turn_off/toggle` executes when its targets include a simulated helper or a chain automation entity.
+- R7: calls execute only for domains this scenario simulates, not for every helper domain.
+- R8, R9: an automation stopped for `runaway_loop` stays off: an executed `automation.turn_on`, `toggle` or `trigger` from another chain member is recorded but not executed for it.
+- R10: the sandbox writes a user per kept-input `user_id` into its own temporary auth store, so a kept input's context shows the person.
+- R11: kept inputs a helper refuses (`vol.Invalid`, `HomeAssistantError`, `ValueError`) are skipped with a warning.
+- R12: `called_by` is set only for runs not started by their own trigger.
+- R13: more than 50 simulated helpers is refused as `too_many_simulated`, not truncated.
+- R14: a timer that is not idle shows its current run's duration, so its configured one is read from the window-start state when that was idle, and otherwise kept with a `helper_config_uncertain` warning.
+- R15: observed writes and driven entities look back 24 hours before the window for runs started earlier.
+- R16: executed `homeassistant.*` calls resolve area, device and label targets through the sandbox registries.
+- R17: a recorded change counts as recreated only when the run's own automation is a chain member, started inside the window, and started by its own trigger or by a member's call.
+- R20: the chain response gives each automation its `reads`, which the panel uses to load tracks and detect stale ones.
+- R21: a track is stale only when a chain automation reads it (a driven entity nobody in the chain reads is not).
+- Window errors from the chain command use the code `window_too_long`.
+
+Deferred, as the non-goals say: scripts, a device model, upstream chains, hand-added members and overrides.
