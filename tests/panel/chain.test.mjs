@@ -41,9 +41,9 @@ const CFG_C = { alias: "C", triggers: [{ trigger: "state", entity_id: "input_boo
 
 const chain = {
   automations: [
-    { entity_id: "automation.a", alias: "A", config: CFG_A, edited: false, reasons: [] },
-    { entity_id: "automation.b", alias: "B", config: CFG_B, edited: false, reasons: [{ kind: "timer_event", entity_id: "timer.hall_occupancy", written_by: "automation.a" }] },
-    { entity_id: "automation.c", alias: "C", config: CFG_C, edited: false, reasons: [] },
+    { entity_id: "automation.a", alias: "A", config: CFG_A, edited: false, reasons: [], reads: ["binary_sensor.door"] },
+    { entity_id: "automation.b", alias: "B", config: CFG_B, edited: false, reasons: [{ kind: "timer_event", entity_id: "timer.hall_occupancy", written_by: "automation.a" }], reads: ["sun.sun", "timer.hall_occupancy"] },
+    { entity_id: "automation.c", alias: "C", config: CFG_C, edited: false, reasons: [], reads: ["input_boolean.away", "light.hall"] },
   ],
   simulated: [
     { entity_id: "timer.hall_occupancy", domain: "timer", config: { duration: "0:05:00" }, written_by: ["automation.a"] },
@@ -262,19 +262,19 @@ test("reasonText says why a member is in the chain, naming the writer by its ali
   assert.equal(reasonText({ kind: "something_new", written_by: "automation.a" }, named), "is linked to Hall motion");
 });
 
-test("chainTrackIds: the selected automation's entities, then the simulated helpers, then the other members', each once, cut at the limit", () => {
-  const referenced = new Map([
-    ["automation.b", ["sun.sun", "timer.hall_occupancy"]],
-    ["automation.c", ["input_boolean.away", "light.hall"]],
-  ]);
-  const all = chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], chain, referenced, 50);
+test("chainTrackIds: the selected automation's entities, then the simulated helpers, then the other members' reads, each once, cut at the limit", () => {
+  const all = chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], chain, 50);
   assert.deepEqual(all.ids, ["binary_sensor.door", "timer.hall_occupancy", "input_boolean.away", "sun.sun", "light.hall"]);
   assert.equal(all.total, 5);
-  const cut = chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], chain, referenced, 3);
+  const cut = chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], chain, 3);
   assert.deepEqual(cut.ids, ["binary_sensor.door", "timer.hall_occupancy", "input_boolean.away"]);
   assert.equal(cut.total, 5);
-  assert.deepEqual(chainTrackIds(["x.y"], null, new Map(), 50), { ids: ["x.y"], total: 1 });
-  assert.deepEqual(chainTrackIds([], chain, { "automation.c": ["light.hall"] }, 50).ids, ["timer.hall_occupancy", "input_boolean.away", "light.hall"], "a plain object works too");
+  assert.deepEqual(chainTrackIds(["x.y"], null, 50), { ids: ["x.y"], total: 1 });
+  assert.deepEqual(chainTrackIds([], chain, 50).ids, ["timer.hall_occupancy", "input_boolean.away", "sun.sun", "light.hall"]);
+  const alone = { ...chain, automations: [{ ...chain.automations[0], reads: ["binary_sensor.door"] }], simulated: [] };
+  assert.deepEqual(chainTrackIds(["binary_sensor.door", "light.porch"], alone, 50).ids, ["binary_sensor.door", "light.porch"], "a chain of one keeps the root's own entities, action targets included");
+  const noReads = { automations: [{ entity_id: "automation.a" }, { entity_id: "automation.b" }], simulated: [] };
+  assert.deepEqual(chainTrackIds([], noReads, 50).ids, [], "an answer without reads adds nothing");
 });
 
 test("droppedChanges: the indexes of the changes the sandbox recreates, on simulated and member tracks only", () => {

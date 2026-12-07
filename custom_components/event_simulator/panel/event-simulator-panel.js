@@ -908,14 +908,14 @@ export function reasonText(reason, chain) {
   }
 }
 
-/* The entities a chain's tracks are for: the selected automation's own (`rootIds`), then the
- * helpers the chain simulates, then what the other members reference (`referenced`, a Map or
- * object of entity_id -> ids), each once, at most `max`. {ids, total}: total before the cut. */
-export function chainTrackIds(rootIds, chain, referenced, max) {
+/* The entities a chain's tracks are for: the selected automation's own (`rootIds`, which for a chain of
+ * one is all of it, action targets included), then the helpers the chain simulates, then what the other
+ * members read (`automations[].reads`, from the config each is replayed with), each once, at most
+ * `max`. {ids, total}: total before the cut. */
+export function chainTrackIds(rootIds, chain, max) {
   const ids = new Set(rootIds || []);
   for (const s of chain?.simulated || []) ids.add(s.entity_id);
-  const of = (id) => (referenced instanceof Map ? referenced.get(id) : referenced?.[id]) || [];
-  for (const a of (chain?.automations || []).slice(1)) for (const id of of(a.entity_id)) ids.add(id);
+  for (const a of (chain?.automations || []).slice(1)) for (const id of a.reads || []) ids.add(id);
   return { ids: [...ids].slice(0, max), total: ids.size };
 }
 
@@ -4188,8 +4188,7 @@ class EventSimulatorPanel extends Base {
    * removed by hand stays away while the chain still wants it. */
   _syncChainTracks() {
     const chain = this._chain;
-    const referenced = new Map([...this._members].map(([id, m]) => [id, m?.referenced_entities || []]));
-    const { ids, total } = chainTrackIds(this._automation?.referenced_entities || [], chain, referenced, MAX_ENTITIES);
+    const { ids, total } = chainTrackIds(this._automation?.referenced_entities || [], chain, MAX_ENTITIES);
     const wanted = new Set(ids);
     const before = this._chainWanted;
     this._chainWanted = wanted;
