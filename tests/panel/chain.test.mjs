@@ -8,6 +8,8 @@ import {
   buildScenario,
   busEventsMessage,
   calendarTriggerEntities,
+  CHAIN_MODE_KEY,
+  chainHint,
   chainMessage,
   chainTrackIds,
   chainTriggerConfig,
@@ -19,9 +21,11 @@ import {
   isRecreatedBusEvent,
   liveReads,
   loneChain,
+  memberOptions,
   messageSizeError,
   normalizeResult,
   parseTime,
+  readChainPref,
   reasonText,
   refusedMembers,
   resultRows,
@@ -32,6 +36,7 @@ import {
   timelineEdited,
   trackBadge,
   warningLabel,
+  writeAutoRunPref,
 } from "../../custom_components/event_simulator/panel/event-simulator-panel.js";
 
 const START = parseTime("2026-01-01T00:00:00Z");
@@ -523,4 +528,70 @@ test("chainTrackIds loads every member's own entity after the simulated helpers,
   // A chain of one that simulates its own helpers replays its own on/off too.
   const own = { automations: [probe.automations[0]], simulated: [{ entity_id: "timer.hall" }] };
   assert.deepEqual(chainTrackIds(["binary_sensor.pir"], own, 50).ids, ["binary_sensor.pir", "timer.hall", "automation.a"]);
+});
+
+// ---- the Chain switch: off by default, a hint while off, the editor's member picker -------------
+
+const memoryStorage = () => {
+  const map = new Map();
+  return { getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, String(v)) };
+};
+
+test("the Chain preference is off until switched on, and survives storage that throws", () => {
+  const storage = memoryStorage();
+  assert.equal(CHAIN_MODE_KEY, "event_simulator.chain");
+  assert.equal(readChainPref(storage), false, "off by default");
+  writeAutoRunPref(true, storage, CHAIN_MODE_KEY);
+  assert.equal(readChainPref(storage), true);
+  writeAutoRunPref(false, storage, CHAIN_MODE_KEY);
+  assert.equal(readChainPref(storage), false);
+  assert.equal(readChainPref({ getItem: () => { throw new Error("blocked"); } }), false);
+  assert.equal(readChainPref(undefined), false);
+});
+
+test("chainHint says nothing for no chain, or one of the automation alone that writes no helpers", () => {
+  assert.equal(chainHint(null), null);
+  assert.equal(chainHint(undefined), null);
+  assert.equal(chainHint(loneChain("automation.a", {})), null);
+  assert.equal(chainHint({ automations: [{ entity_id: "automation.a" }] }), null, "simulated missing counts as none");
+});
+
+test("chainHint counts the other automations, singular and plural, and names helpers when there are only those", () => {
+  const a = { entity_id: "automation.a" };
+  const b = { entity_id: "automation.b" };
+  const c = { entity_id: "automation.c" };
+  assert.equal(chainHint({ automations: [a, b], simulated: [] }), "Sets off 1 more automation. Turn on Chain to replay them together.");
+  assert.equal(chainHint({ automations: [a, b, c], simulated: [{ entity_id: "timer.hall" }] }), "Sets off 2 more automations. Turn on Chain to replay them together.");
+  assert.equal(chainHint({ automations: [a], simulated: [{ entity_id: "timer.hall" }] }), "Writes helpers other automations may react to. Turn on Chain to simulate them.");
+});
+
+test("memberOptions lists the members in chain order, the one in the editor selected and the edited ones marked", () => {
+  const chain = {
+    automations: [
+      { entity_id: "automation.a", alias: "Hall motion" },
+      { entity_id: "automation.b", alias: "Hall clear" },
+      { entity_id: "automation.c" },
+    ],
+  };
+  const edits = new Map([["automation.c", { config: {} }]]);
+  assert.deepEqual(memberOptions(chain, edits, null), [
+    { entity_id: "automation.a", alias: "Hall motion", edited: false, selected: true },
+    { entity_id: "automation.b", alias: "Hall clear", edited: false, selected: false },
+    { entity_id: "automation.c", alias: "automation.c", edited: true, selected: false },
+  ], "with nothing picked the root is in the editor; a member without an alias goes by its entity id");
+  const rootEdited = new Map([...edits, ["automation.a", { config: {} }]]);
+  const picked = memberOptions(chain, rootEdited, "automation.b");
+  assert.deepEqual(picked.map((o) => [o.entity_id, o.selected, o.edited]), [
+    ["automation.a", false, true],
+    ["automation.b", true, false],
+    ["automation.c", false, true],
+  ], "the root's edit is passed in under its own key");
+  assert.deepEqual(memberOptions(null, new Map(), null), []);
+});
+
+test("memberOptions leaves out the members dropped from the chain, which the chain may still list until it is asked again", () => {
+  const chain = { automations: [{ entity_id: "automation.a" }, { entity_id: "automation.b" }, { entity_id: "automation.c" }] };
+  const options = memberOptions(chain, new Map(), null, ["automation.b"]);
+  assert.deepEqual(options.map((o) => o.entity_id), ["automation.a", "automation.c"]);
+  assert.deepEqual(memberOptions(chain, new Map(), null, ["automation.a"]).map((o) => o.entity_id), ["automation.a", "automation.b", "automation.c"], "the root is never dropped");
 });

@@ -913,6 +913,30 @@ export function loneChain(entityId, config, alias = entityId) {
   return { automations: [{ entity_id: entityId, alias, config, edited: false, reasons: [] }], simulated: [], driven: [], live_runs: {}, warnings: [] };
 }
 
+/* The line under the automation picker while the Chain switch is off: what turning it on would
+ * add (other automations, else helpers to simulate), or null when the chain is the automation alone
+ * with nothing to simulate (or there is no chain yet). */
+export function chainHint(chain) {
+  const others = asList(chain?.automations).length - 1;
+  if (others >= 1) return `Sets off ${others} more automation${others === 1 ? "" : "s"}. Turn on Chain to replay them together.`;
+  if (!chain || !asList(chain.simulated).length) return null;
+  return "Writes helpers other automations may react to. Turn on Chain to simulate them.";
+}
+
+/* The config editor's member picker: [{entity_id, alias, edited, selected}] for each member of
+ * `chain` in chain order but those in `exclude` (dropped, while the chain still lists them until it
+ * is asked again; never the root). `edited` is whether `memberEdits` (a Map or Set by entity id, the
+ * root's own edit under its key) has it; `selected` is the member in the editor, `cfgFor`, or the
+ * root when that is null. */
+export function memberOptions(chain, memberEdits, cfgFor, exclude = []) {
+  const members = asList(chain?.automations);
+  const inEditor = cfgFor ?? members[0]?.entity_id;
+  const dropped = new Set(asList(exclude));
+  return members
+    .filter((a, i) => i === 0 || !dropped.has(a.entity_id))
+    .map((a) => ({ entity_id: a.entity_id, alias: a.alias || a.entity_id, edited: !!memberEdits?.has?.(a.entity_id), selected: a.entity_id === inEditor }));
+}
+
 /* What a track is in the replay: "simulated" (a helper the chain writes, run in the sandbox),
  * "stale" (`stale`, a Set or list, has it: see chainStale, a chain automation reads it and its
  * history came from automations being changed) or "replayed" (its recorded history, as it happened). */
@@ -1733,6 +1757,8 @@ export const LARGE_SCENARIO_BYTES = 512 * 1024; // ... a request larger than thi
 export const MAX_AUTO_RUN_DELAY = 10e3;
 const AUTO_RUN_KEY = "event_simulator.auto_run";
 export const AUTO_SUGGEST_KEY = "event_simulator.auto_suggest";
+// The Chain switch (#53): replay the automations the selected one sets off with it. Written with writeAutoRunPref.
+export const CHAIN_MODE_KEY = "event_simulator.chain";
 
 /* The debounce after a replay that took `last.duration` ms for a `last.size` byte request.
  * A slow replay of a big scenario (days of a chatty sensor) waits about as long as that
@@ -1750,6 +1776,16 @@ export function readAutoRunPref(storage = globalThis.localStorage, key = AUTO_RU
     return storage?.getItem(key) !== "off";
   } catch {
     return true;
+  }
+}
+
+/* The remembered Chain switch, which unlike Auto-run defaults to off: most edits concern one
+ * automation. Storage that is missing or throws leaves it off. */
+export function readChainPref(storage = globalThis.localStorage) {
+  try {
+    return storage?.getItem(CHAIN_MODE_KEY) === "on";
+  } catch {
+    return false;
   }
 }
 
