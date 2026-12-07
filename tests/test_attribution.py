@@ -18,7 +18,7 @@ from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
-from custom_components.event_simulator import history
+from custom_components.event_simulator import attribution, history
 
 USER_ID = "0123abcd" * 4
 TURN_ON_X = {"action": "input_boolean.turn_on", "target": {"entity_id": "input_boolean.x"}}
@@ -154,6 +154,30 @@ async def test_automation_trigger_service_run_is_not_own_trigger(hass: HomeAssis
 
     timeline = await recorded(freezer, hass, start, ["input_boolean.x"], origins=True)
 
+    origin = event_for(timeline, "input_boolean.x", "on")["origin"]
+    assert origin == {"kind": "automation", "entity_id": "automation.a", "run_started": ANY, "own_trigger": False, "called_by": "automation.b"}
+
+
+async def test_runs_and_callers_are_found_across_chunks(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, start: datetime, monkeypatch: pytest.MonkeyPatch
+):
+    """One context id per lookup: a's and b's runs come from different chunks, and b's run, already found as a run, is a's caller."""
+    monkeypatch.setattr(attribution, "CHUNK", 1)
+    trigger_a = {"action": "automation.trigger", "target": {"entity_id": "automation.a"}}
+    await setup(
+        hass,
+        [
+            automation("a", [on("input_boolean.never")], [TURN_ON_X]),
+            automation("b", [on("input_boolean.trigger")], [trigger_a]),
+        ],
+    )
+    freezer.move_to(start + timedelta(minutes=5))
+    await turn_on(hass, "input_boolean.trigger")
+
+    # automation.b's own state row (its `last_triggered`) carries b's run context.
+    timeline = await recorded(freezer, hass, start, ["input_boolean.x", "automation.b"], origins=True)
+
+    assert {event["origin"]["entity_id"] for event in timeline["events"] if event["entity_id"] == "automation.b"} == {"automation.b"}
     origin = event_for(timeline, "input_boolean.x", "on")["origin"]
     assert origin == {"kind": "automation", "entity_id": "automation.a", "run_started": ANY, "own_trigger": False, "called_by": "automation.b"}
 
