@@ -15,6 +15,7 @@ from homeassistant.helpers import entity_registry as er
 import pytest
 
 from custom_components.event_simulator import history
+from custom_components.event_simulator.sandbox.engine import MAX_RUNS_PER_INSTANT
 
 from .test_engine import run_child, ts, utc
 from .test_engine_fidelity import START, scenario
@@ -164,7 +165,7 @@ CASES: dict[str, dict[str, Any]] = {
         events=[change(60, PIR, "on")],
         traces="none",
     ),
-    # The ping-pong at 01:00 again; at 02:00 C tries to turn both back on and toggles the boolean that would restart it, and also turns on D, off at the start.
+    # The ping-pong at 01:00 again; at 02:00 C tries to turn both back on, to run A, and toggles the boolean that would restart the loop; the same calls turn on and run D, off at the start.
     "revived_runaway": interacting(
         [
             {"id": "a", "alias": "A off", "triggers": [{"trigger": "state", "entity_id": PRESENCE, "to": "on"}], "actions": [{"action": "input_boolean.turn_off", "target": {"entity_id": PRESENCE}}]},
@@ -181,6 +182,7 @@ CASES: dict[str, dict[str, Any]] = {
                 "actions": [
                     {"action": "automation.toggle", "target": {"entity_id": "automation.a_off"}},
                     {"action": "automation.turn_on", "target": {"entity_id": ["automation.b_on", "automation.d_door_light"]}},
+                    {"action": "automation.trigger", "target": {"entity_id": ["automation.a_off", "automation.d_door_light"]}},
                     {"action": "input_boolean.toggle", "target": {"entity_id": PRESENCE}},
                 ],
             },
@@ -197,6 +199,18 @@ CASES: dict[str, dict[str, Any]] = {
         events=[change(60, PIR, "on"), change(120, BUTTON, "on"), change(180, DOOR, "on")],
         traces="summary",
         # Kept low: without the rule the revived loop runs until this limit stops it.
+        time_limit_seconds=30,
+    ),
+    # B runs A through `automation.trigger` on every change of the boolean A toggles: a loop that runs both away. (Two automations that only `automation.trigger` each other never do: the call keeps the caller running until the other's run ends, so `single` drops the re-entry, `queued` deadlocks and `parallel` stops at its `max`.)
+    "trigger_loop": interacting(
+        [
+            {"id": "a", "alias": "A toggles", "mode": "queued", "triggers": [{"trigger": "state", "entity_id": PIR, "to": "on"}], "actions": [{"action": "input_boolean.toggle", "target": {"entity_id": PRESENCE}}]},
+            {"id": "b", "alias": "B runs A", "mode": "queued", "triggers": [{"trigger": "state", "entity_id": PRESENCE}], "actions": [{"action": "automation.trigger", "target": {"entity_id": "automation.a_toggles"}}]},
+        ],
+        SIMULATED[:1],
+        initial_states={PIR: {"state": "off"}, PRESENCE: {"state": "off"}},
+        events=[change(60, PIR, "on")],
+        traces="summary",
         time_limit_seconds=30,
     ),
     "reload": interacting(
@@ -344,11 +358,22 @@ def test_a_runaway_automation_stays_off_when_another_turns_it_on(results):
     assert result["error"] is None, result["error"]
     assert "time_limit" not in codes(result)
     assert [item["error"] and item["error"]["code"] for item in result["automations"]] == ["runaway_loop", "runaway_loop", None, None]
-    # After the loop at 01:00, only C (02:00) and D (03:00) run: A and B stayed off through C's calls and the toggle that would have restarted them.
-    assert [(started, index) for started, index in runs(result) if started > at(60)] == [(at(120), 2), (at(180), 3)]
+    # After the loop at 01:00, only C and the D it triggers (02:00) and D for the door (03:00) run: A and B stayed off and unrun through C's calls and the toggle that would have restarted them.
+    assert [(started, index) for started, index in runs(result) if started > at(60)] == [(at(120), 2), (at(120), 3), (at(180), 3)]
     calls = {(call["domain"], call["service"]): call["executed"] for call in result["service_calls"] if call["automation"] == 2}
     # A call naming only a runaway automation is not executed; one naming others too still is, for them.
-    assert calls == {("automation", "toggle"): False, ("automation", "turn_on"): True, ("input_boolean", "toggle"): True}
+    assert calls == {("automation", "toggle"): False, ("automation", "turn_on"): True, ("automation", "trigger"): True, ("input_boolean", "toggle"): True}
+
+
+def test_a_runaway_automation_is_not_run_by_automation_trigger(results):
+    result = results["trigger_loop"]
+    assert result["error"] is None, result["error"]
+    assert "time_limit" not in codes(result)
+    assert [item["error"] and item["error"]["code"] for item in result["automations"]] == ["runaway_loop", "runaway_loop"]
+    # A runs no more once it is turned off: B's later `automation.trigger` calls on it are recorded, not executed.
+    assert [item["run_count"] for item in result["automations"]] == [MAX_RUNS_PER_INSTANT, MAX_RUNS_PER_INSTANT]
+    executed = [call["executed"] for call in result["service_calls"] if call["domain"] == "automation"]
+    assert executed[0] is True and executed[-1] is False
 
 
 def test_reload_calls_are_never_executed(results):
