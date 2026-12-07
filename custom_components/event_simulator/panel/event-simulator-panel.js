@@ -4630,16 +4630,16 @@ class EventSimulatorPanel extends Base {
     );
   }
 
-  /* Open a member in the config editor; not while the config there does not parse. */
-  _editMember(entityId) {
-    if (this._cfgError) return;
+  /* Open a member in the config editor; not while the config there does not parse. The chain list's Edit scrolls the editor into view; the editor's own picker (`scroll` false) is in it already. */
+  _editMember(entityId, { scroll = true } = {}) {
+    if (this._cfgError) return this._updateMemberPick();
     const target = entityId === this._entityId ? null : entityId;
     if (target !== this._cfgFor) {
       this._cfgFor = target;
       this._renderConfig();
     }
     this._render();
-    this.shadowRoot.getElementById("config")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+    if (scroll) this.shadowRoot.getElementById("config")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
   }
 
   /* Drop a member from the chain (its recorded changes then replay as they happened), or bring
@@ -5364,6 +5364,7 @@ class EventSimulatorPanel extends Base {
           <div class="cfg-head">
             <h2 id="cfg-title">Automation config</h2>
             <span id="cfg-badge"></span>
+            <span class="cfg-pick small" id="cfg-pick" hidden><label for="cfg-member-pick">Editing:</label> <select id="cfg-member-pick"></select></span>
           </div>
           <div class="muted small cfg-member" id="cfg-member" hidden></div>
           <div class="alert info"><div><strong>For what-ifs only.</strong> Edits here change what the simulator runs and nothing else. They are never saved to Home Assistant; the real automation stays as it is.</div></div>
@@ -5565,10 +5566,11 @@ class EventSimulatorPanel extends Base {
     member.textContent = named
       ? this._cfgFor
         ? `${this._cfgFor}, a member of the chain. An edit here changes what the replay runs for it, and the chain is worked out again with it.`
-        : `${this._entityId}, the automation you picked. Edit the others from the chain above.`
+        : `${this._entityId}, the automation you picked. Switch to another automation of the chain with Editing above.`
       : waiting
         ? `Your edits to ${waiting === 1 ? "another automation" : `${waiting} other automations`} of the chain are kept, but not replayed while Chain is off.`
         : "";
+    this._updateMemberPick();
     const edited = this._editorEdited();
     badge.className = `chip ${this._cfgError ? "fail" : edited ? "edited" : "none"}`;
     const suggested = !this._cfgFor && this._automation?.suggested;
@@ -5584,6 +5586,27 @@ class EventSimulatorPanel extends Base {
         : suggested
           ? `Run uses suggestion #${suggested} as suggested; replace its placeholder action with yours.`
           : "Run uses the automation as saved in Home Assistant.";
+  }
+
+  /* The config card's member picker (#53): with Chain on and more than one current member, "Editing:" and every member of the chain but the dropped ones, edited ones marked. Locked while the config in the editor does not parse, as the chain list's Edit buttons are. */
+  _updateMemberPick() {
+    const root = this.shadowRoot;
+    const pick = root.getElementById("cfg-pick");
+    const select = root.getElementById("cfg-member-pick");
+    if (!pick || !select) return;
+    const edited = new Set([...this._memberEdits.keys(), ...(this._cfgDraft !== null ? [this._entityId] : [])]);
+    const options = this._chainOn && this._chainRoot() ? memberOptions(this._chain, edited, this._cfgFor, this._chainExclude) : [];
+    pick.hidden = options.length < 2;
+    // Redrawn only when the list changes, so an open dropdown is not closed under the pointer by a status update.
+    const key = JSON.stringify(options);
+    if (select.dataset.key !== key) {
+      select.dataset.key = key;
+      select.innerHTML = options.map((o) => `<option value="${esc(o.entity_id)}"${o.selected ? " selected" : ""}>${esc(o.alias)}${o.edited ? " • edited" : ""}</option>`).join("");
+    }
+    // A pick the editor refused (see _editMember) goes back to the member in it.
+    select.value = options.find((o) => o.selected)?.entity_id ?? "";
+    select.disabled = !!this._cfgError;
+    select.title = this._cfgError ? "Fix or revert the config in the editor first" : "The automation of the chain in the editor";
   }
 
   /* The result no longer applies (another automation, window or scenario): drop it and
@@ -6140,6 +6163,8 @@ class EventSimulatorPanel extends Base {
     this._focusName = false;
     if (typing) this._restoreField(typing);
     this._updateDirty();
+    // The config card is drawn apart, but its member picker follows drops and edits made out here.
+    this._updateMemberPick();
     this._syncReady();
   }
 
@@ -8779,6 +8804,11 @@ class EventSimulatorPanel extends Base {
     if (id === "automation") this._selectAutomation(ev.target.value);
     else if (id === "auto-run") this._setAutoRun(ev.target.checked);
     else if (id === "chain-mode") this._setChainOn(ev.target.checked);
+    else if (id === "cfg-member-pick") {
+      this._editMember(ev.target.value, { scroll: false });
+      // The card is drawn anew for the member: the keyboard stays on its picker.
+      this.shadowRoot.getElementById("cfg-member-pick")?.focus({ preventScroll: true });
+    }
     else if (id === "ln-kind" && this._laneSel) this._keepLaneDraft();
     else if (id === "auto-suggest") this._setAutoSuggest(ev.target.checked);
     else if (id === "sg-kind-cond") this._setKindFilter({ conditions: ev.target.checked });
@@ -8988,7 +9018,10 @@ class EventSimulatorPanel extends Base {
       .fld textarea, .cfg-text { font: inherit; font-family: var(--code-font-family, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 0.85em; color: var(--primary-text-color); background: var(--card-background-color); border: 1px solid var(--divider-color); border-radius: 6px; padding: 7px 8px; box-sizing: border-box; width: 100%; resize: vertical; }
       .editor-actions { display: flex; flex-wrap: wrap; gap: 8px; }
       button.primary.small-btn { padding: 6px 18px; }
-      .cfg-head { display: flex; align-items: center; gap: 10px; }
+      .cfg-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+      .cfg-pick { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; min-width: 0; color: var(--secondary-text-color); }
+      .cfg-pick[hidden] { display: none; }
+      .cfg-pick select { padding: 4px 6px; max-width: 280px; color: var(--primary-text-color); }
       h2 { font-size: 1.1em; font-weight: 500; margin: 0 0 12px; }
       .cfg-head h2 { margin: 0; }
       .cfg-head { margin-bottom: 12px; }

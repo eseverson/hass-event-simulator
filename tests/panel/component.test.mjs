@@ -162,3 +162,37 @@ test("a saved scenario turns Chain on only when it kept a chain; one without lea
     delete globalThis.localStorage;
   }
 });
+
+test("the config editor's member picker lists the current members only, and picking the root takes the editor back to it (review focus 5)", () => {
+  const p = chainPanel();
+  p._chain.automations.push({ entity_id: "automation.c", alias: "C <dropped>", config: {}, edited: false, reasons: [], reads: [] });
+  p._chainExclude = ["automation.c"];
+  p._memberEdits.set("automation.b", { config: { ...CFG_B, alias: "B edited" }, text: "" });
+  const els = { "cfg-pick": { hidden: true }, "cfg-member-pick": { dataset: {}, innerHTML: "", value: "", disabled: false, title: "" } };
+  p.shadowRoot.getElementById = (id) => els[id] ?? null;
+  const select = els["cfg-member-pick"];
+  p._updateMemberPick();
+  assert.equal(els["cfg-pick"].hidden, false);
+  assert.equal(select.innerHTML, `<option value="automation.a">A</option><option value="automation.b" selected>B • edited</option>`, "C is dropped; B is in the editor and edited");
+  assert.equal(select.value, "automation.b");
+  p._editMember("automation.a", { scroll: false });
+  assert.equal(p._cfgFor, null, "the root is in the editor again");
+  p._updateMemberPick();
+  assert.equal(select.value, "automation.a");
+  // A config that does not parse locks it, as it does the chain list's Edit buttons.
+  p._cfgError = "bad";
+  p._updateMemberPick();
+  assert.equal(select.disabled, true);
+  p._editMember("automation.b", { scroll: false });
+  assert.equal(p._cfgFor, null, "a pick is refused while the config does not parse");
+  p._cfgError = null;
+  // Hidden with Chain off, and for a chain of the root alone.
+  p._chainOn = false;
+  p._updateMemberPick();
+  assert.equal(els["cfg-pick"].hidden, true);
+  p._chainOn = true;
+  p._chainExclude = ["automation.b", "automation.c"];
+  p._updateMemberPick();
+  assert.equal(els["cfg-pick"].hidden, true);
+  dispose(p);
+});
