@@ -17,6 +17,7 @@ import {
   filterRecreatedBusEvents,
   isRecreated,
   isRecreatedBusEvent,
+  liveReads,
   loneChain,
   messageSizeError,
   parseTime,
@@ -395,4 +396,30 @@ test("chainTriggerConfig takes equal configs once: an unedited member's live and
   assert.equal(chainTriggerConfig([CFG_A, { ...CFG_A }]), CFG_A);
   const union = chainTriggerConfig([CFG_A, CFG_B, { ...CFG_B }]);
   assert.equal(union.triggers.length, 2);
+});
+
+test("liveReads remembers each member's reads from chains where it was unedited", () => {
+  const live = liveReads({}, chain);
+  assert.deepEqual(live, { "automation.a": ["binary_sensor.door"], "automation.b": ["sun.sun", "timer.hall_occupancy"], "automation.c": ["input_boolean.away", "light.hall"] });
+  // An edit's chain says what the edit reads; the member's live reads stay as they were.
+  const edited = { ...chain, automations: chain.automations.map((a, i) => (i === 1 ? { ...a, config: CFG_B_EDITED, edited: true, reads: ["timer.hall_occupancy"] } : a)) };
+  assert.deepEqual(liveReads(live, edited)["automation.b"], ["sun.sun", "timer.hall_occupancy"]);
+  assert.equal("automation.b" in liveReads({}, edited), false, "a member first seen edited has no live reads yet");
+  assert.deepEqual(liveReads(null, null), {});
+});
+
+test("chainTrackIds: an edited member keeps its live reads and adds the edit's, never its action targets", () => {
+  const live = liveReads({}, chain);
+  const before = chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], chain, 50, live).ids;
+  // B edited where only its actions changed (light.kitchen is a target, not a read): the same tracks.
+  const actions = { ...chain, automations: chain.automations.map((a, i) => (i === 1 ? { ...a, edited: true } : a)) };
+  assert.deepEqual(chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], actions, 50, live).ids, before);
+  // B edited to drop a read and add one: the baseline still reads sun.sun, the edit reads binary_sensor.motion.
+  const reads = { ...chain, automations: chain.automations.map((a, i) => (i === 1 ? { ...a, edited: true, reads: ["binary_sensor.motion", "timer.hall_occupancy"] } : a)) };
+  const ids = chainTrackIds(["binary_sensor.door", "timer.hall_occupancy"], reads, 50, live).ids;
+  assert.deepEqual(ids.filter((id) => !before.includes(id)), ["binary_sensor.motion"]);
+  assert.ok(before.every((id) => ids.includes(id)), "nothing the baseline reads goes");
+  // The root's own edit adds what it now reads; its own entities come first as before.
+  const root = { ...chain, automations: chain.automations.map((a, i) => (i === 0 ? { ...a, edited: true, reads: ["binary_sensor.door", "sensor.lux"] } : a)) };
+  assert.deepEqual(chainTrackIds(["binary_sensor.door"], root, 50, live).ids.slice(0, 2), ["binary_sensor.door", "sensor.lux"]);
 });

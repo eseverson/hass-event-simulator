@@ -909,14 +909,25 @@ export function reasonText(reason, chain) {
 }
 
 /* The entities a chain's tracks are for: the selected automation's own (`rootIds`, which for a chain of
- * one is all of it, action targets included), then the helpers the chain simulates, then what the other
- * members read (`automations[].reads`, from the config each is replayed with), each once, at most
- * `max`. {ids, total}: total before the cut. */
-export function chainTrackIds(rootIds, chain, max) {
+ * one is all of it, action targets included) and, when it is edited, what the edit reads; then the
+ * helpers the chain simulates; then what the other members read (`automations[].reads`, from the config
+ * each is replayed with) and, for an edited one, what it reads live (`live`, see liveReads), since the
+ * baseline replays that. Each once, at most `max`. {ids, total}: total before the cut. */
+export function chainTrackIds(rootIds, chain, max, live = {}) {
   const ids = new Set(rootIds || []);
+  const [root, ...others] = chain?.automations || [];
+  if (root?.edited) for (const id of root.reads || []) ids.add(id);
   for (const s of chain?.simulated || []) ids.add(s.entity_id);
-  for (const a of (chain?.automations || []).slice(1)) for (const id of a.reads || []) ids.add(id);
+  for (const a of others) for (const id of [...(a.reads || []), ...(a.edited ? (live || {})[a.entity_id] || [] : [])]) ids.add(id);
   return { ids: [...ids].slice(0, max), total: ids.size };
+}
+
+/* Each member's reads as it is live: `known` with the reads of the members `chain` has unedited.
+ * A chain asked with an edit gives the edit's reads, so an edited member keeps those from before. */
+export function liveReads(known, chain) {
+  const out = { ...(known || {}) };
+  for (const a of chain?.automations || []) if (!a.edited && Array.isArray(a.reads)) out[a.entity_id] = a.reads;
+  return out;
 }
 
 /* The indexes of a track's changes the sandbox makes itself, which the replay leaves out (see
@@ -3611,6 +3622,7 @@ class EventSimulatorPanel extends Base {
     this._chainSeq = 0;
     this._chainTimer = null;
     this._chainWanted = new Set(); // the track entities the last chain asked for
+    this._liveReads = {}; // each member's reads as it is live (liveReads), kept while it is edited
     this._chainExclude = []; // members dropped from the chain
     this._chainEdits = 0; // bumped on every member edit, for the replay's fingerprint
     this._chainBaseline = false; // a scenario just loaded: its saved state is taken again once the chain's tracks are in
@@ -4285,6 +4297,7 @@ class EventSimulatorPanel extends Base {
     this._chainBusy = false;
     this._chainError = null;
     this._chainWanted = new Set();
+    this._liveReads = {};
     this._chainExclude = [];
     this._chainEdits++;
     this._chainBaseline = false;
@@ -4346,6 +4359,7 @@ class EventSimulatorPanel extends Base {
     if (this._chainRoot() !== root) return;
     if (chain) {
       this._chain = { ...chain, simulated: chain.simulated || [], driven: chain.driven || [], live_runs: chain.live_runs || {}, warnings: chain.warnings || [] };
+      this._liveReads = liveReads(this._liveReads, this._chain);
       this._chainError = null;
     } else {
       // A backend without the command (an old one behind a cached panel) replays as before, silently.
@@ -4373,16 +4387,8 @@ class EventSimulatorPanel extends Base {
    * removed by hand stays away while the chain still wants it. */
   _syncChainTracks() {
     const chain = this._chain;
-    // Both replays' inputs (#53): the chain's `reads` follow the edits, and the baseline runs the
-    // live configs, so an edited member's live entities stay too (the root's are its own).
-    const root = chain.automations[0]?.entity_id;
-    const edited = this._editedMembers().map((a) => a.entity_id);
-    const own = [
-      ...(this._automation?.referenced_entities || []),
-      ...(edited.includes(root) ? chain.automations[0].reads || [] : []),
-      ...edited.filter((id) => id !== root).flatMap((id) => this._members.get(id)?.referenced_entities || []),
-    ];
-    const { ids, total } = chainTrackIds(own, chain, MAX_ENTITIES);
+    // Both replays' inputs (#53): an edited member's live reads stay, which the baseline replays.
+    const { ids, total } = chainTrackIds(this._automation?.referenced_entities || [], chain, MAX_ENTITIES, this._liveReads);
     const wanted = new Set(ids);
     const before = this._chainWanted;
     this._chainWanted = wanted;
