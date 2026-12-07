@@ -23,7 +23,7 @@ import voluptuous as vol
 from homeassistant.components.automation import DATA_COMPONENT
 from homeassistant.components.labs.const import LABS_DATA
 from homeassistant.components.recorder import get_instance
-# The recorder has no public API for reading bus events by type over a window, or a state row's own timestamps, so the tables are queried read-only, as core's logbook does (homeassistant/components/logbook/queries/common.py selects over these same `Events` / `EventTypes` / `EventData` models, and logbook/processor.py resolves ids with `states_meta_manager.get_many`). A schema this code does not expect surfaces as a `recorder_failed` SimulatorError, not a traceback.
+# The recorder has no public API for reading bus events by type over a window, or a row's own timestamps and context, so the tables are queried read-only, as core's logbook does (homeassistant/components/logbook/queries/common.py selects over these same `Events` / `EventTypes` / `EventData` models, their context columns included, and logbook/processor.py resolves ids with `states_meta_manager.get_many`; attribution.py credits a context the way logbook/processor.py `ContextAugmenter` does). A schema this code does not expect surfaces as a `recorder_failed` SimulatorError, not a traceback.
 from homeassistant.components.recorder.db_schema import EventData, Events, EventTypes, States
 from homeassistant.components.recorder.history import (
     get_significant_states_with_session,
@@ -45,6 +45,7 @@ from homeassistant.util import dt as dt_util
 from homeassistant.util.json import json_loads
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
+from .attribution import origin_of, read_origins, read_state_contexts
 from .sandbox.calendars import MAX_CALENDAR_EVENTS, MAX_CALENDARS, events_from_states, merge_events, parse_event
 
 MAX_ENTITIES = 50
@@ -212,6 +213,7 @@ async def async_get_timeline(
     *,
     max_window: timedelta | None = None,
     max_events: int | None = None,
+    origins: bool = False,
 ) -> dict[str, Any]:
     """The state of each entity at `start`, plus every state write in [start, end).
 
@@ -224,6 +226,8 @@ async def async_get_timeline(
     source, and a made-up start state would present a guess as history.
 
     The window and the number of state changes are capped at `max_window` / `max_events` (a replay's limits unless the caller is Suggest mode).
+
+    With `origins`, every initial state and event also carries `origin`: the automation run, person, or nobody that wrote its row (`attribution.origin_of`), from the row's recorded context.
     """
     start, end = dt_util.as_utc(start), dt_util.as_utc(end)
     max_window = MAX_WINDOW if max_window is None else max_window
@@ -240,7 +244,7 @@ async def async_get_timeline(
     # The live states are read here, on the event loop; everything proportional to the recorded rows runs in the recorder's executor.
     unrecorded = {entity_id: _unrecorded_attributes(hass, entity_id) for entity_id in entity_ids}
     return await get_instance(hass).async_add_executor_job(
-        partial(_read_timeline, hass, list(entity_ids), start, end, unrecorded, max_events)
+        partial(_read_timeline, hass, list(entity_ids), start, end, unrecorded, max_events, origins)
     )
 
 
@@ -251,10 +255,12 @@ def _read_timeline(
     end: datetime,
     unrecorded: dict[str, dict[str, Any]],
     max_events: int,
+    origins: bool = False,
 ) -> dict[str, Any]:
     """Recorder executor: `async_get_timeline`'s result, refused as `too_many_events` before any event is built."""
     states, stamps = _read_recorder(hass, entity_ids, start, end)
     initial_states: dict[str, dict[str, Any]] = {}
+    start_contexts: dict[str, tuple[bytes | None, bytes | None]] = {}
     changes: list[State] = []
     for entity_id, entity_states in states.items():
         for state in entity_states:
@@ -262,13 +268,14 @@ def _read_timeline(
             if state.last_updated > start:
                 changes.append(state)
             elif (stamp := stamps.get(entity_id)) is not None:
-                last_changed, last_updated = stamp
+                last_changed, last_updated, context_id, user_id = stamp
                 initial_states[entity_id] = {
                     "state": state.state,
                     "attributes": _with_unrecorded(state, unrecorded.get(entity_id) or {}),
                     "last_changed": last_changed.isoformat(),
                     "last_updated": last_updated.isoformat(),
                 }
+                start_contexts[entity_id] = (context_id, user_id)
     if len(changes) > max_events:
         raise SimulatorError(
             "too_many_events",
@@ -287,7 +294,33 @@ def _read_timeline(
         }
         for state in changes
     ]
+    if origins:
+        _add_origins(hass, entity_ids, start, end, initial_states, start_contexts, changes, events)
     return {"initial_states": initial_states, "events": events}
+
+
+def _add_origins(
+    hass: HomeAssistant,
+    entity_ids: list[str],
+    start: datetime,
+    end: datetime,
+    initial_states: dict[str, dict[str, Any]],
+    start_contexts: dict[str, tuple[bytes | None, bytes | None]],
+    changes: list[State],
+    events: list[dict[str, Any]],
+) -> None:
+    """Recorder executor: an `origin` on each initial state (from its start row's context, `start_contexts`) and on each event (`events[i]` built from `changes[i]`, matched to its row by entity and `last_updated_ts`)."""
+    try:
+        with session_scope(hass=hass, read_only=True) as session:
+            contexts = read_state_contexts(session, entity_ids, start, end)
+            context_ids = {context_id for context_id, _ in (*contexts.values(), *start_contexts.values()) if context_id is not None}
+            credited = read_origins(session, context_ids)
+    except SQLAlchemyError as err:
+        raise _recorder_failed(err) from err
+    for entity_id, initial in initial_states.items():
+        initial["origin"] = origin_of(*start_contexts[entity_id], credited)
+    for state, event in zip(changes, events, strict=True):
+        event["origin"] = origin_of(*contexts.get((state.entity_id, state.last_updated_timestamp), (None, None)), credited)
 
 
 def is_system_event_type(event_type: str) -> bool:
@@ -302,16 +335,17 @@ async def async_get_bus_events(
     *,
     event_types: Iterable[str] | None = None,
     max_events: int = MAX_BUS_EVENTS,
+    origins: bool = False,
 ) -> dict[str, Any]:
     """The recorder's bus events in [start, end) (the scenario's `bus_events`), oldest first: `{bus_events: [{at, event_type, data}], dropped_event_types}`.
 
-    Every recorded type (or only `event_types`) except Home Assistant's own bookkeeping (`is_system_event_type`). When there are more than `max_events`, whole types are left out, the busiest first, and named in `dropped_event_types`.
+    Every recorded type (or only `event_types`) except Home Assistant's own bookkeeping (`is_system_event_type`). When there are more than `max_events`, whole types are left out, the busiest first, and named in `dropped_event_types`. With `origins`, every event also carries `origin`, from its own context (`attribution.origin_of`).
     """
     start, end = dt_util.as_utc(start), dt_util.as_utc(end)
     check_window(start, end, MAX_SUGGEST_WINDOW)
     wanted = None if event_types is None else set(event_types)
     return await get_instance(hass).async_add_executor_job(
-        partial(_read_bus_events, hass, start, end, wanted, max_events)
+        partial(_read_bus_events, hass, start, end, wanted, max_events, origins)
     )
 
 
@@ -399,26 +433,30 @@ async def _async_calendar_get_events(
 
 
 def _read_bus_events(
-    hass: HomeAssistant, start: datetime, end: datetime, wanted: set[str] | None, max_events: int
+    hass: HomeAssistant, start: datetime, end: datetime, wanted: set[str] | None, max_events: int, origins: bool = False
 ) -> dict[str, Any]:
     """Recorder executor: `async_get_bus_events`'s result (see `_query_bus_events`)."""
+    credited: dict[bytes, dict[str, Any]] = {}
     try:
         rows, dropped = _query_bus_events(hass, start, end, wanted, max_events)
+        if origins:
+            with session_scope(hass=hass, read_only=True) as session:
+                credited = read_origins(session, {context_id for *_, context_id, _ in rows if context_id is not None})
     except SQLAlchemyError as err:
         raise _recorder_failed(err) from err
-    return {
-        "bus_events": [
-            {"at": dt_util.utc_from_timestamp(at).isoformat(), "event_type": event_type, "data": data}
-            for at, event_type, data in rows
-        ],
-        "dropped_event_types": dropped,
-    }
+    bus_events = []
+    for at, event_type, data, context_id, user_id in rows:
+        event: dict[str, Any] = {"at": dt_util.utc_from_timestamp(at).isoformat(), "event_type": event_type, "data": data}
+        if origins:
+            event["origin"] = origin_of(context_id, user_id, credited)
+        bus_events.append(event)
+    return {"bus_events": bus_events, "dropped_event_types": dropped}
 
 
 def _query_bus_events(
     hass: HomeAssistant, start: datetime, end: datetime, wanted: set[str] | None, max_events: int
-) -> tuple[list[tuple[float, str, dict[str, Any]]], list[str]]:
-    """Count the window's events by type, keep the quietest types up to `max_events`, and read those."""
+) -> tuple[list[tuple[float, str, dict[str, Any], bytes | None, bytes | None]], list[str]]:
+    """Count the window's events by type, keep the quietest types up to `max_events`, and read those: `(time_fired_ts, event_type, data, context_id_bin, context_user_id_bin)`."""
     start_ts, end_ts = start.timestamp(), end.timestamp()
     in_window = (Events.time_fired_ts >= start_ts) & (Events.time_fired_ts < end_ts)
     with session_scope(hass=hass, read_only=True) as session:
@@ -446,7 +484,14 @@ def _query_bus_events(
         if not kept:
             return [], sorted(dropped)
         rows = session.execute(
-            select(Events.time_fired_ts, EventTypes.event_type, EventData.shared_data, Events.event_data)
+            select(
+                Events.time_fired_ts,
+                EventTypes.event_type,
+                EventData.shared_data,
+                Events.event_data,
+                Events.context_id_bin,
+                Events.context_user_id_bin,
+            )
             .select_from(Events)
             .join(EventTypes, Events.event_type_id == EventTypes.event_type_id)
             .outerjoin(EventData, Events.data_id == EventData.data_id)
@@ -454,12 +499,12 @@ def _query_bus_events(
             .order_by(Events.time_fired_ts, Events.event_id)
         ).all()
     found = []
-    for at, event_type, shared, legacy in rows:
+    for at, event_type, shared, legacy, context_id, user_id in rows:
         try:
             data = json_loads(shared or legacy or "{}")
         except ValueError:
             continue
-        found.append((at, event_type, data if isinstance(data, dict) else {}))
+        found.append((at, event_type, data if isinstance(data, dict) else {}, context_id, user_id))
     return found, sorted(dropped)
 
 
@@ -688,7 +733,7 @@ def _template_literals(templates: Iterable[str]) -> set[str]:
 
 def _read_recorder(
     hass: HomeAssistant, entity_ids: list[str], start: datetime, end: datetime
-) -> tuple[dict[str, list[Any]], dict[str, tuple[datetime, datetime]]]:
+) -> tuple[dict[str, list[Any]], dict[str, tuple[datetime, datetime, bytes | None, bytes | None]]]:
     """Recorder executor: the window's states, and when each start state was set.
 
     Both reads share one session so the timestamps describe the same rows the
@@ -724,25 +769,26 @@ def _recorder_failed(err: SQLAlchemyError) -> SimulatorError:
 
 def _start_state_stamps(
     hass: HomeAssistant, session: Session, entity_ids: list[str], start: datetime
-) -> dict[str, tuple[datetime, datetime]]:
-    """`(last_changed, last_updated)` of each entity's last row before `start`.
+) -> dict[str, tuple[datetime, datetime, bytes | None, bytes | None]]:
+    """`(last_changed, last_updated, context_id_bin, context_user_id_bin)` of each entity's last row before `start`.
 
     The same row the recorder picks for a start state (latest `last_updated_ts`
     strictly before `start`), read for the timestamps the recorder replaces with
     `start`. One limit-1 reverse scan of the (metadata_id, last_updated_ts) index
     per entity, the lookup the recorder itself uses for a single entity; the
     recorder stores `last_changed_ts` as NULL when it equals `last_updated_ts`.
+    The row's context is for `origins` (see `_add_origins`).
     """
     metadata_ids = get_instance(hass).states_meta_manager.get_many(
         entity_ids, session, False
     )
     start_ts = start.timestamp()
-    stamps: dict[str, tuple[datetime, datetime]] = {}
+    stamps: dict[str, tuple[datetime, datetime, bytes | None, bytes | None]] = {}
     for entity_id, metadata_id in metadata_ids.items():
         if metadata_id is None:
             continue
         row = session.execute(
-            select(States.last_updated_ts, States.last_changed_ts)
+            select(States.last_updated_ts, States.last_changed_ts, States.context_id_bin, States.context_user_id_bin)
             .where(
                 States.metadata_id == metadata_id,
                 States.last_updated_ts < start_ts,
@@ -752,10 +798,12 @@ def _start_state_stamps(
         ).first()
         if row is None:
             continue
-        last_updated_ts, last_changed_ts = row
+        last_updated_ts, last_changed_ts, context_id, user_id = row
         stamps[entity_id] = (
             dt_util.utc_from_timestamp(last_changed_ts or last_updated_ts),
             dt_util.utc_from_timestamp(last_updated_ts),
+            context_id,
+            user_id,
         )
     return stamps
 

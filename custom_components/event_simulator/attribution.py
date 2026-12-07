@@ -1,0 +1,102 @@
+"""Who made a recorded state change or bus event: an automation run, a person, or nobody known.
+
+The recorder stores each row's context (`context_id_bin`, `context_user_id_bin`, `context_parent_id_bin`). An automation run's service calls and events carry the run's own context, which its `automation_triggered` event carries too, so a row with that context was made by that run (the interacting automations spec, §1). Everything here runs in the recorder's executor, in a read-only session the caller opens.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from datetime import datetime
+from typing import Any, NamedTuple
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from homeassistant.components.automation import ATTR_SOURCE, EVENT_AUTOMATION_TRIGGERED
+# No public recorder API says which automation run made a row, so it is resolved the way core's logbook resolves "triggered by automation X": logbook/processor.py `ContextAugmenter` looks a row's `context_id_bin` up among rows read from these same tables, selected with the context columns of logbook/queries/common.py (`EVENT_COLUMNS`, `EVENT_COLUMNS_FOR_STATE_SELECT`), and logbook/processor.py turns `context_user_id_bin` back into a user id with `bytes_to_uuid_hex_or_none`. Read only. A schema this code does not expect raises SQLAlchemyError, which history.py turns into a `recorder_failed` SimulatorError.
+from homeassistant.components.recorder.db_schema import EventData, Events, EventTypes, States, StatesMeta
+from homeassistant.components.recorder.models import bytes_to_uuid_hex_or_none
+from homeassistant.const import ATTR_ENTITY_ID
+from homeassistant.util import dt as dt_util
+from homeassistant.util.json import json_loads
+
+# Context ids per `IN (...)`, well under the bound parameters SQLite allows in one statement.
+CHUNK = 500
+
+
+class _Run(NamedTuple):
+    """An automation run, from its `automation_triggered` row."""
+
+    entity_id: str
+    started: float
+    own_trigger: bool
+    parent_id: bytes | None
+
+
+def read_origins(session: Session, context_ids: Iterable[bytes]) -> dict[bytes, dict[str, Any]]:
+    """Recorder executor: the automation run behind each of `context_ids`, as an origin; context ids no run made are left out.
+
+    `{"kind": "automation", "entity_id", "run_started", "own_trigger", "called_by"}`: `run_started` is when the run's actions started (its `automation_triggered`, ISO UTC); `own_trigger` is whether one of its own triggers started it (the event names a `source`; an `automation.trigger` call, the editor's "Run actions" included, has none); `called_by`, for a run its own trigger did not start, is the automation whose run made the `automation.trigger` call (the run's parent context is that run's), else None. A run its own trigger started has a parent too, the context of the change it triggered on, which may be another automation's run; that run did not call it, so `called_by` stays None. Runs are found by context id, not by time, so one that started before the window is found too.
+    """
+    runs = _automation_runs(session, context_ids)
+    parents = {run.parent_id for run in runs.values() if not run.own_trigger and run.parent_id is not None}
+    known = runs | _automation_runs(session, parents - runs.keys())
+    origins: dict[bytes, dict[str, Any]] = {}
+    for context_id, run in runs.items():
+        caller = None if run.own_trigger or run.parent_id is None else known.get(run.parent_id)
+        origins[context_id] = {
+            "kind": "automation",
+            "entity_id": run.entity_id,
+            "run_started": dt_util.utc_from_timestamp(run.started).isoformat(),
+            "own_trigger": run.own_trigger,
+            "called_by": None if caller is None else caller.entity_id,
+        }
+    return origins
+
+
+def origin_of(context_id: bytes | None, user_id: bytes | None, credited: Mapping[bytes, dict[str, Any]]) -> dict[str, Any]:
+    """A row's origin from its context: the automation run `credited` (`read_origins`) has for `context_id`, else the person whose user id the context carries (`{"kind": "user", "user_id"}`, the hex string Home Assistant uses for user ids), else `{"kind": "none"}` (an integration acting on its own, a timer finishing, ...)."""
+    if context_id is not None and (origin := credited.get(context_id)) is not None:
+        return dict(origin)
+    if (user := bytes_to_uuid_hex_or_none(user_id)) is not None:
+        return {"kind": "user", "user_id": user}
+    return {"kind": "none"}
+
+
+def read_state_contexts(
+    session: Session, entity_ids: Iterable[str], start: datetime, end: datetime
+) -> dict[tuple[str, float], tuple[bytes | None, bytes | None]]:
+    """Recorder executor: `(context_id_bin, context_user_id_bin)` of each of the entities' state rows in (start, end), by `(entity_id, last_updated_ts)`: the rows the recorder's history returns for the window, in one read."""
+    rows = session.execute(
+        select(StatesMeta.entity_id, States.last_updated_ts, States.context_id_bin, States.context_user_id_bin)
+        .select_from(States)
+        .join(StatesMeta, States.metadata_id == StatesMeta.metadata_id)
+        .where(
+            StatesMeta.entity_id.in_(list(entity_ids)),
+            States.last_updated_ts > start.timestamp(),
+            States.last_updated_ts < end.timestamp(),
+        )
+    ).all()
+    return {(entity_id, updated): (context_id, user_id) for entity_id, updated, context_id, user_id in rows}
+
+
+def _automation_runs(session: Session, context_ids: Iterable[bytes]) -> dict[bytes, _Run]:
+    """The automation runs whose `automation_triggered` carries one of `context_ids`, by context id (`context_id_bin` is indexed)."""
+    ids = list(set(context_ids))
+    runs: dict[bytes, _Run] = {}
+    for at in range(0, len(ids), CHUNK):
+        rows = session.execute(
+            select(Events.context_id_bin, Events.context_parent_id_bin, Events.time_fired_ts, EventData.shared_data, Events.event_data)
+            .select_from(Events)
+            .join(EventTypes, Events.event_type_id == EventTypes.event_type_id)
+            .outerjoin(EventData, Events.data_id == EventData.data_id)
+            .where(EventTypes.event_type == EVENT_AUTOMATION_TRIGGERED, Events.context_id_bin.in_(ids[at : at + CHUNK]))
+        ).all()
+        for context_id, parent_id, started, shared, legacy in rows:
+            try:
+                data = json_loads(shared or legacy or "{}")
+            except ValueError:
+                continue
+            if isinstance(data, dict) and isinstance(entity_id := data.get(ATTR_ENTITY_ID), str) and started is not None:
+                runs[context_id] = _Run(entity_id, started, ATTR_SOURCE in data, parent_id)
+    return runs
