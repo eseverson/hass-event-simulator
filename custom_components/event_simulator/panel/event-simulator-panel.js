@@ -6702,6 +6702,7 @@ class EventSimulatorPanel extends Base {
       parts.push(this._hintsRow(scale));
       if (this._suggestion(this._suggestSel)) parts.push(this._firesRow(scale));
     }
+    if (this._mode === "replay" && this._result) parts.push(this._accuracyHtml());
     if (this._mode === "replay" && (this._result || this._running)) parts.push(this._resultsRows(scale));
     if (this._mode === "replay" && this._result) {
       for (const [id, states] of Object.entries(this._result.helperStates || {})) {
@@ -7136,6 +7137,10 @@ class EventSimulatorPanel extends Base {
     const chain = this._mode === "replay" && !(this._chainBusy && !this._chain) ? this._replayChain() : null;
     const member = chain?.automations.find((a) => a.entity_id === track.entity_id);
     const name = track.entity_id === this._entityId ? "This automation (enabled state)" : member ? `${member.alias} (enabled state)` : this._friendlyName(track.entity_id);
+    // A replay of one automation with nothing simulated badges nothing, as before chains, unless
+    // the edit made a track stale.
+    const shown = chain && trackBadge(track.entity_id, chain, this._staleSet());
+    const badge = shown && (shown === "stale" || this._interactingChain()) ? shown : null;
     const unit = this._unit(track);
     // While a change mark or the whole track is dragged, the track draws the would-be timeline.
     const preview =
@@ -7174,12 +7179,13 @@ class EventSimulatorPanel extends Base {
         <div class="track-head">
           <span class="name">${esc(name || track.entity_id)}</span>
           ${name ? `<span class="eid mono">${esc(track.entity_id)}</span>` : ""}
-          ${chain ? this._badgeHtml(trackBadge(track.entity_id, chain)) : ""}
+          ${badge ? this._badgeHtml(badge) : ""}
           ${track.edited ? `<span class="chip edited" title="${editedCount} edited item${editedCount === 1 ? "" : "s"}; deleted changes are not counted">edited</span>
             <button class="link" data-action="reset-track" data-entity="${esc(track.entity_id)}" title="Put this track back to its recorded history">Reset</button>` : ""}
           ${this._shiftChip(shifting ? view : track, shifting)}
           <span class="meta">${meta}</span>
           <button class="icon" data-action="remove-track" data-entity="${esc(track.entity_id)}" title="Remove track" aria-label="Remove ${esc(track.entity_id)}">×</button>
+          ${badge === "stale" ? `<span class="small stale-note">Its recorded history came from the automations being changed, which call it differently after the edit: what it did next in the replay may not have happened.</span>` : ""}
         </div>
         <svg class="track${track.edited ? " is-edited" : ""}${shifting ? " shifting" : ""}" data-row="track" data-entity="${esc(track.entity_id)}" width="${scale.width}" height="${height}">
           ${this._hatch(`h-${hashString(track.entity_id)}`)}
@@ -7426,6 +7432,64 @@ class EventSimulatorPanel extends Base {
     const rows = resultRows(this._resultChain?.automations || [], this._result, after);
     const value = { rows, after, pairs: after ? rows.flatMap((r) => r.pairs) : [] };
     this._cmpCache = { key, value };
+    return value;
+  }
+
+  /* The accuracy line above the Runs rows (#53): the baseline against what happened live,
+   * expandable to what differs, and saying so when the comparison rests on it. Off while the
+   * timeline is edited, as the replay then plays what did not happen; nothing when the chain
+   * says nothing of what happened (a suggestion, a chain that could not be asked for). */
+  _accuracyHtml() {
+    const view = this._accuracy();
+    if (!view) return "";
+    if (this._tracks.some((t) => t.edited) || this._lanes.some((l) => l.edited)) {
+      return `<div class="row accuracy small muted" title="It compares the baseline replay with what happened, which an edited timeline no longer is">Accuracy check off: the timeline is edited</div>`;
+    }
+    if (view.ok) return `<div class="row accuracy small"><span class="chip pass">accurate</span> ${esc(view.text)}</div>`;
+    const rests = this._comparison().after ? " The before and after comparison below rests on this baseline, so it may be off too." : "";
+    const at = (t) => `<button class="link mono" data-action="jump" data-t="${t}" title="Show it on the timeline">${esc(this._fullTime(t))}</button>`;
+    const list = (title, items) =>
+      items.length
+        ? `<div class="small">${esc(title)}</div><ul class="small">${items
+            .slice(0, 50)
+            .map((x) => `<li>${at(x.at)} ${esc(x.alias)}</li>`)
+            .join("")}${items.length > 50 ? `<li class="muted">…and ${items.length - 50} more</li>` : ""}</ul>`
+        : "";
+    const helpers = view.helpers
+      .map((h) => `<li><span class="mono">${esc(h.entity_id)}</span>: ${h.spans.slice(0, 5).map((sp) => `${at(sp.from)} to ${esc(this._fullTime(sp.to))}`).join(", ")}${h.spans.length > 5 ? `, and ${h.spans.length - 5} more` : ""}</li>`)
+      .join("");
+    return `<details class="row accuracy alert warning" data-key="accuracy" ${this._openAttr("accuracy")}>
+        <summary><strong>${esc(view.text)}</strong>${esc(rests)}</summary>
+        ${list("Live runs the replay does not have:", view.missing)}
+        ${list("Replayed runs that did not happen live:", view.extra)}
+        ${helpers ? `<div class="small">Simulated helpers whose replayed states differ from the recorded ones:</div><ul class="small">${helpers}</ul>` : ""}
+      </details>`;
+  }
+
+  /* accuracyView of the shown baseline, cached on it, its chain and the simulated helpers' history. */
+  _accuracy() {
+    const chain = this._resultChain;
+    if (!chain || !this._result) return null;
+    const tracks = (chain.simulated || []).map((h) => this._track(h.entity_id)).filter((t) => t?.recorded);
+    const key = [this._result, chain, this._window.start, this._window.end, ...tracks.map((t) => t.recorded)];
+    const c = this._accCache;
+    if (c && c.key.length === key.length && c.key.every((x, i) => x === key[i])) return c.value;
+    const helpers = tracks.map((t) => ({ entity_id: t.entity_id, recorded: t.recorded }));
+    const value = accuracyView({ members: chain.automations, liveRuns: chain.live_runs, baseline: this._result, helpers, start: this._window.start, end: this._window.end });
+    this._accCache = { key, value };
+    return value;
+  }
+
+  /* The tracks to mark stale (chainStale), cached on the compared results. A member's reads may
+   * differ between the two chains (an edit reads other entities): either counts. */
+  _staleSet() {
+    const after = this._result ? this._comparison().after : null;
+    const key = [this._result, after, this._resultChain, this._after.chain];
+    if (this._staleCache?.key.every((x, i) => x === key[i])) return this._staleCache.value;
+    const chains = [this._resultChain, this._after.chain].filter(Boolean);
+    const merged = { driven: chains.flatMap((c) => c.driven || []), automations: chains.flatMap((c) => c.automations) };
+    const value = chainStale(merged, this._result, after);
+    this._staleCache = { key, value };
     return value;
   }
 
@@ -8954,6 +9018,11 @@ class EventSimulatorPanel extends Base {
       .cfg-member { margin: -6px 0 10px; }
       .chip.sim { background: rgba(var(--rgb-primary-color, 3, 169, 244), .15); color: var(--primary-color); }
       .chip.stale-chip { background: rgba(255,152,0,.2); color: var(--warning-color, #ff9800); }
+      .stale-note { flex: 1 1 100%; color: var(--warning-color, #ff9800); }
+      .accuracy { margin: 6px 0 0; }
+      details.accuracy { display: block; }
+      details.accuracy > summary { cursor: pointer; }
+      .accuracy ul { margin: 2px 0 6px; padding-left: 20px; }
       .ev.dropped { stroke-dasharray: 3 3; opacity: .5; }
       .ev.dropped.edited, .ev.dropped.sel { opacity: 1; }
       .ghost { opacity: .5; }
