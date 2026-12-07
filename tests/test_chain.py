@@ -14,7 +14,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
 from sqlalchemy.exc import OperationalError
 
 from homeassistant.core import HomeAssistant, ServiceCall, callback
-from homeassistant.helpers import area_registry as ar, entity_registry as er
+from homeassistant.helpers import area_registry as ar, entity_registry as er, label_registry as lr
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 
@@ -344,6 +344,42 @@ async def test_chain_resolves_area_targets_to_helpers(hass: HomeAssistant):
     result = await async_get_chain(hass, "automation.a", *window())
 
     assert [item["entity_id"] for item in result["automations"]] == ["automation.a", "automation.b"]
+    assert [item["entity_id"] for item in result["simulated"]] == ["input_boolean.hall_occupied"]
+
+
+async def test_chain_resolves_registry_targets_of_automation_calls(hass: HomeAssistant):
+    """automation.turn_off by label acts on the automations carrying that label: a `calls` link."""
+    label = lr.async_get(hass).async_create("Night")
+    a = automation("a", [on("binary_sensor.door")], [{"action": "automation.turn_off", "target": {"label_id": label.label_id}}])
+    b = automation("b", [on("binary_sensor.window")], [])
+    c = automation("c", [on("binary_sensor.window")], [])
+    await setup(hass, [a, b, c])
+    er.async_get(hass).async_update_entity("automation.b", labels={label.label_id})
+
+    result = await async_get_chain(hass, "automation.a", *window())
+
+    assert [item["entity_id"] for item in result["automations"]] == ["automation.a", "automation.b"]
+    assert result["automations"][1]["reasons"] == [{"kind": "calls", "entity_id": "automation.b", "written_by": "automation.a"}]
+
+
+async def test_chain_resolves_area_targets_of_homeassistant_calls(hass: HomeAssistant):
+    """homeassistant.turn_on by area writes the area's input_booleans and acts on its automations; a timer there has no turn_on, so it is not written."""
+    area = ar.async_get(hass).async_create("Hall")
+    a = automation("a", [on("binary_sensor.door")], [{"action": "homeassistant.turn_on", "target": {"area_id": area.id}}])
+    b = automation("b", [on("input_boolean.hall_occupied")], [])
+    c = automation("c", [on("binary_sensor.window")], [])
+    d = automation("d", [{"trigger": "state", "entity_id": "timer.hall"}], [])
+    await setup(hass, [a, b, c, d], input_boolean={"hall_occupied": {}}, timer={"hall": {"duration": 60}})
+    for entity_id in ("input_boolean.hall_occupied", "automation.c", "timer.hall"):
+        er.async_get(hass).async_update_entity(entity_id, area_id=area.id)
+
+    result = await async_get_chain(hass, "automation.a", *window())
+
+    assert [(item["entity_id"], item["reasons"]) for item in result["automations"]] == [
+        ("automation.a", []),
+        ("automation.b", [{"kind": "reads", "entity_id": "input_boolean.hall_occupied", "written_by": "automation.a"}]),
+        ("automation.c", [{"kind": "calls", "entity_id": "automation.c", "written_by": "automation.a"}]),
+    ]
     assert [item["entity_id"] for item in result["simulated"]] == ["input_boolean.hall_occupied"]
 
 

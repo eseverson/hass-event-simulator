@@ -6,7 +6,7 @@ Automations link only through what the sandbox simulates: helper entities (`SIMU
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import partial
@@ -100,26 +100,17 @@ def config_writes(config: Mapping[str, Any]) -> Writes:
             fired.append((event_type, None if "event_data_template" in node or not isinstance(data, dict) else data))
         if (call := _call(path, node)) is None:
             continue
-        named: dict[str, set[str]] = {}
-        for entity_id in call.entity_ids:
-            named.setdefault(_domain(entity_id), set()).add(entity_id)
-        if call.domain in SIMULATED_DOMAINS:
-            entities |= named.get(call.domain, set())
-            if call.templates:
-                templated.append(path)
-        elif call.domain == "automation" and call.service in _AUTOMATION_SERVICES:
-            automations |= named.get("automation", set())
-        elif call.domain == "homeassistant" and call.service in _GENERIC_SERVICES:
-            for domain in _GENERIC_HELPERS:
-                entities |= named.get(domain, set())
-            automations |= named.get("automation", set())
-            if call.service != "turn_off":
-                scripts |= named.get("script", set())
-        elif call.domain == "script":
-            if call.service in ("turn_on", "toggle"):
-                scripts |= named.get("script", set())
-            elif call.service not in ("turn_off", "reload"):
-                scripts.add(f"script.{call.service}")
+        found_entities, found_automations = _split_written(call, call.entity_ids)
+        entities |= found_entities
+        automations |= found_automations
+        if call.domain in SIMULATED_DOMAINS and call.templates:
+            templated.append(path)
+        if (call.domain == "homeassistant" and call.service in _GENERIC_SERVICES and call.service != "turn_off") or (
+            call.domain == "script" and call.service in ("turn_on", "toggle")
+        ):
+            scripts |= {entity_id for entity_id in call.entity_ids if _domain(entity_id) == "script"}
+        elif call.domain == "script" and call.service not in ("turn_off", "reload"):
+            scripts.add(f"script.{call.service}")
     return Writes(frozenset(entities), frozenset(events), frozenset(automations), frozenset(scripts), tuple(templated), tuple(fired))
 
 
@@ -202,8 +193,8 @@ async def async_get_chain(
     if root not in used:
         raise SimulatorError("not_found", f"No automation {root}")
 
-    calls = {entity_id: [call for call in _calls(config) if call.domain in SIMULATED_DOMAINS] for entity_id, config in used.items()}
-    templated = {entity_id: [call for call in found if call.templates] for entity_id, found in calls.items()}
+    calls = {entity_id: list(_calls(config)) for entity_id, config in used.items()}
+    templated = {entity_id: [call for call in found if call.domain in SIMULATED_DOMAINS and call.templates] for entity_id, found in calls.items()}
     runs, written = await get_instance(hass).async_add_executor_job(
         partial(_read_runs, hass, start, end, {entity_id for entity_id, found in templated.items() if found})
     )
@@ -217,17 +208,16 @@ async def async_get_chain(
     nodes: dict[str, Node] = {}
     for entity_id, config in used.items():
         writes = config_writes(config)
-        extra = {
-            found
-            for call in calls[entity_id]
-            if call.registry
-            for found in _registry_entities(hass, call.registry)
-            if _domain(found) == call.domain
-        }
+        entities, automations = set(writes.entities), set(writes.automations)
+        for call in calls[entity_id]:
+            if call.registry:
+                found_entities, found_automations = _split_written(call, _registry_entities(hass, call.registry))
+                entities |= found_entities
+                automations |= found_automations
         if domains := {call.domain for call in templated[entity_id]}:
-            extra |= {found for found in recorded_writes(entity_id) if _domain(found) in domains}
-        if extra - writes.entities:
-            writes = replace(writes, entities=writes.entities | extra)
+            entities |= {found for found in recorded_writes(entity_id) if _domain(found) in domains}
+        if entities != writes.entities or automations != writes.automations:
+            writes = replace(writes, entities=frozenset(entities), automations=frozenset(automations))
         nodes[entity_id] = Node(frozenset(config_reads(hass, config)), writes, _event_triggers(config))
     members, reasons, left_out = build_chain(root, nodes, exclude, MAX_AUTOMATIONS)
 
@@ -448,6 +438,21 @@ def _call(path: str, node: dict[str, Any]) -> _Call | None:
                 else:
                     call.registry.setdefault(key, set()).add(item.strip())
     return call
+
+
+def _split_written(call: _Call, entity_ids: Iterable[str]) -> tuple[set[str], set[str]]:
+    """Of the entities the call names (or its area / device / floor / label target reaches), the helpers it writes and the automations it acts on: a helper call writes the helpers of its own domain, an `automation.*` call acts on automations, and a `homeassistant.turn_on` / `turn_off` / `toggle` writes input_booleans and acts on automations."""
+    if call.domain in SIMULATED_DOMAINS:
+        domains = frozenset({call.domain})
+    elif call.domain == "automation" and call.service in _AUTOMATION_SERVICES:
+        domains = frozenset({"automation"})
+    elif call.domain == "homeassistant" and call.service in _GENERIC_SERVICES:
+        domains = _GENERIC_HELPERS | {"automation"}
+    else:
+        return set(), set()
+    written = {entity_id for entity_id in entity_ids if _domain(entity_id) in domains}
+    automations = {entity_id for entity_id in written if _domain(entity_id) == "automation"}
+    return written - automations, automations
 
 
 def _matches(data: Any, wanted: Any) -> bool:
