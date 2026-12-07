@@ -68,10 +68,11 @@ The `history` and `bus_events` websocket commands take `origins: true` and pass 
 
 ```json
 {
-  "automations": [{"entity_id", "alias", "config", "edited": false, "reasons": [{"kind": "reads", "entity_id": "input_boolean.evening_presence", "written_by": "automation.a"}], "reads": ["input_boolean.evening_presence"]}],
+  "automations": [{"entity_id", "alias", "config", "edited": false, "reasons": [{"kind": "reads", "entity_id": "input_boolean.evening_presence", "written_by": "automation.a"}], "reads": ["input_boolean.evening_presence"], "fires": ["hall_clear"], "calls": ["automation.c"]}],
   "simulated": [{"entity_id", "domain", "config", "written_by": ["automation.a"]}],
   "driven": [{"entity_id", "written_by": ["automation.c"]}],
   "live_runs": {"automation.a": ["2026-12-05T18:02:11+00:00", "..."]},
+  "recorded": true,
   "warnings": [{"code", "message"}]
 }
 ```
@@ -83,8 +84,10 @@ The `history` and `bus_events` websocket commands take `origins: true` and pass 
 - **Chain:** breadth-first from the root over edges, skipping `exclude`, capped at `MAX_AUTOMATIONS` (`chain_truncated` warning naming what was left out, farthest first).
 - **Simulated:** entities in the helper domains (`input_boolean`, `input_number`, `input_select`, `input_text`, `input_datetime`, `input_button`, `counter`, `timer`) written by any chain automation. Each carries `config`, its YAML config rebuilt from the live state's attributes (name, and the domain's settings listed above; never `initial`, so it restores; `restore: true` for timers and counters). A helper whose window-start recorded attributes differ from the live config on a setting (a timer's `duration` changed since) gets a `helper_config_changed` warning: the live config is used.
 - **Driven:** non-simulated entities with recorded changes credited to chain automations (candidates for stale, goal 6).
-- **Live runs:** each chain automation's `automation_triggered` times in the window (for the accuracy check).
-- `configs` (`{entity_id: config}`) are the panel's edited configs: they replace the live config for the static reads and writes, so an edit that makes A write a new helper brings that helper (and its readers) in. Recorder attribution is always of the live automations.
+- **Live runs:** each chain automation's `automation_triggered` times in the window (for the accuracy check), only of the runs a replay starts too (R25).
+- **Fires and calls** (R23): each automation's own `event:` types and the automations its `automation.*` / `homeassistant.turn_*` calls act on, in either config.
+- **Recorded** (R26): whether the recorder still has states from the window start on.
+- `configs` (`{entity_id: config}`) are the panel's edited configs: they replace the live config for the static reads and writes, so an edit that makes A write a new helper brings that helper (and its readers) in; the live configs' chain is kept as well (R22). Recorder attribution is always of the live automations.
 
 New websocket command `event_simulator/chain` `{entity_id, start, end, configs?, exclude?}` (admin, same window caps as `history`).
 
@@ -159,6 +162,12 @@ Rulings that changed or refined what this spec says (numbers from the build ledg
 - R17: a recorded change counts as recreated only when the run's own automation is a chain member, started inside the window, and started by its own trigger or by a member's call.
 - R20: the chain response gives each automation its `reads`, which the panel uses to load tracks and detect stale ones.
 - R21: a track is stale only when a chain automation reads it (a driven entity nobody in the chain reads is not).
-- Window errors from the chain command use the code `window_too_long`.
+- R22: with edits, the chain is the union of the edited configs' chain and the live configs' (`build_chains`): the edits' members first, then the ones only the live graph reaches, capped at 25 together; reasons from both; a helper either config of a member writes is simulated. §2's "edited configs replace live" hid a subtractive edit (A no longer writes what B reads drops B from both replays); now B runs in both and its runs show as lost.
+- R23: a recorded change of a simulated helper is recreated only when the run's automation is in that helper's `written_by`; a member's own on/off only when the run's automation is that member or `calls` it; a recorded bus event only when the crediting member `fires` that event type itself. Scripts and scenes run in the caller's context, so what a member made through one is credited to its run, but the sandbox only records those calls: such changes are kept as inputs. The chain response gains `automations[].fires` and `automations[].calls`, and a `chain_through_scene` warning names each scene a member calls (`scene.turn_on`, `homeassistant.turn_on` of a scene, `scene.apply`), as `chain_through_script` does for scripts.
+- R24: an interacting chain loads every member's own entity as a track, after the simulated helpers, so each member's recorded on/off and `last_triggered` restore and replay (a member off at the window start stays off). A plain replay of one automation is unchanged.
+- R25: `live_runs` keeps a run only when its own trigger started it (`automation_triggered` with `source`) or a kept member run called it (its parent context): a run from the editor's Run actions or an `automation.trigger` from outside the chain, and what it called, no longer count as missing from the baseline.
+- R26: the chain response's `recorded` says whether the recorder still holds the window start (the recorder's oldest state, as core's history `has_states_before` reads it); when it does not, the accuracy line reads "Accuracy check off: the recorder no longer has this window".
+- The panel files the per-domain calls an executed `homeassistant.*` call makes (`nested`) under that call, out of counts, diffs and stale checks.
+- Window errors from the chain command use the code `window_too_long`; its `exclude`, and a saved chain's `excluded`, hold at most 100 automations.
 
 Deferred, as the non-goals say: scripts, a device model, upstream chains, hand-added members and overrides.
