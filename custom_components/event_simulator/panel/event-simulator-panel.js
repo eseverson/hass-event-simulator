@@ -5630,6 +5630,8 @@ class EventSimulatorPanel extends Base {
       suggestOptions: this._mode === "suggest" ? suggestOptions(this._tolerance) : null,
       helpers: this._replayHelpers,
       lanes: this._lanes,
+      // The chain (#53): who was dropped from it, and the other members' edits.
+      chain: { excluded: this._chainExclude, configs: Object.fromEntries([...this._memberEdits].map(([id, edit]) => [id, edit.config])) },
     });
   }
 
@@ -5797,6 +5799,12 @@ class EventSimulatorPanel extends Base {
     this._clearEdits();
     this._resetSuggest();
     this._resetChain();
+    // The chain as saved (#53): its dropped members and the other members' edits, which the first
+    // chain request is asked with; one saved without is the selected automation alone.
+    const savedChain = chainFromScenario(record);
+    this._chainExclude = savedChain.excluded.filter((id) => id !== entityId);
+    this._memberEdits = new Map(Object.entries(savedChain.configs).filter(([id]) => id !== entityId).map(([id, config]) => [id, { config, text: null }]));
+    this._chainEdits++;
     // Saved from Suggest mode (it has options) or not; labels load either way.
     this._mode = isObject(record.suggest_options) ? "suggest" : "replay";
     this._labels = labelsFromScenario(record.labels);
