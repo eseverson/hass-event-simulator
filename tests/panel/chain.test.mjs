@@ -365,3 +365,28 @@ test("a week of a chatty sensor with origins still fits one save message", () =>
   const payload = scenarioPayload({ name: "week", entityId: "automation.a", automation: CFG_A, start: START, end: START + 7 * 864e5, tracks: [{ entity_id: "sensor.house_power", initial: null, events }] });
   assert.equal(messageSizeError(saveMessage(payload, null)), null);
 });
+
+test("lane events go out without their origin, saved or replayed (the store takes only at, event_type, data, edited)", () => {
+  const lane = (type, events) => ({ id: `event:${type}`, kind: "event", event_type: type, events, recorded: { initial: null, events } });
+  const lanes = [
+    lane("zha_event", [
+      { at: IN, event_type: "zha_event", data: { command: "on" }, origin: { kind: "none" } },
+      { at: "2026-01-01T11:00:00Z", event_type: "zha_event", data: { command: "off" }, origin: { kind: "user", user_id: "u1" }, edited: true },
+    ]),
+  ];
+  const noOrigin = (events) => events.every((e) => !("origin" in e));
+  const payload = scenarioPayload({ name: "x", entityId: "automation.a", automation: CFG_A, start: START, end: END, tracks: [], lanes });
+  assert.equal(payload.bus_events.length, 2);
+  assert.ok(noOrigin(payload.bus_events), "saved");
+  assert.equal(payload.bus_events[1].edited, true, "the edited mark stays in a save");
+  const plain = buildScenario({ automation: CFG_A, start: START, end: END, tracks: [], lanes });
+  assert.equal(plain.bus_events.length, 2);
+  assert.ok(noOrigin(plain.bus_events), "replayed alone");
+  const chained = buildChainScenario({ chain, configs: {}, start: START, end: END, tracks: tracks(), lanes });
+  assert.equal(chained.bus_events.length, 2);
+  assert.ok(noOrigin(chained.bus_events), "replayed with a chain");
+  const recorded = [{ at: IN, event_type: "timer.finished", data: { entity_id: "timer.other" }, origin: { kind: "none" } }];
+  assert.ok(noOrigin(buildChainScenario({ chain, configs: {}, start: START, end: END, tracks: tracks(), busEvents: recorded }).bus_events), "and without lanes");
+  assert.ok(noOrigin(buildScenario({ automation: CFG_B, start: START, end: END, tracks: [], busEvents: recorded }).bus_events));
+  assert.equal(lanes[0].events[0].origin.kind, "none", "the lanes keep theirs");
+});

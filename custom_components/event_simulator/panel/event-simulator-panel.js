@@ -705,6 +705,15 @@ function stripMarks(item) {
   return rest;
 }
 
+/* An item without who made it (#53), where nothing past the panel takes it: the store's bus
+ * events allow only at, event_type, data and edited, and a replay's bus events need none once
+ * the recreated ones are out. */
+function withoutOrigin(item) {
+  if (!item || !("origin" in item)) return item;
+  const { origin, ...rest } = item;
+  return rest;
+}
+
 /* The scenario sent to event_simulator/simulate (see the design spec). Events from all
  * tracks merged into one list ordered by time, as the child replays them. `automation`
  * is always the config as an object, edited or not (see the config editor below). */
@@ -729,8 +738,8 @@ export function buildScenario({ automation, start, end, tracks, busEvents = [], 
   };
   // The lanes' bus events (#48), or else the recorded ones the automation's event triggers listen to (#35).
   const bus = lanes
-    ? lanes.flatMap((l) => l.events.filter((e) => parseTime(e.at) >= start && parseTime(e.at) < end).map(stripMarks)).sort((a, b) => parseTime(a.at) - parseTime(b.at))
-    : busEventsFor(busEvents, eventTriggerTypes(automation), start, end);
+    ? lanes.flatMap((l) => l.events.filter((e) => parseTime(e.at) >= start && parseTime(e.at) < end).map((e) => withoutOrigin(stripMarks(e)))).sort((a, b) => parseTime(a.at) - parseTime(b.at))
+    : busEventsFor(busEvents, eventTriggerTypes(automation), start, end).map(withoutOrigin);
   if (bus.length) scenario.bus_events = bus;
   // The events of the calendars the automation's calendar triggers read (#37); a calendar
   // without them serves the events its recorded states name (the child does that).
@@ -853,7 +862,7 @@ export function buildChainScenario({ chain, configs = {}, start, end, tracks, bu
   const scenario = buildScenario({ automation: automations[0], start, end, tracks: [...split.tracks, ...initials], busEvents: [], calendars: {}, helpers, lanes: kept });
   delete scenario.automation;
   if (!lanes) {
-    const wanted = busEventsFor(bus, types, start, end);
+    const wanted = busEventsFor(bus, types, start, end).map(withoutOrigin);
     if (wanted.length) scenario.bus_events = wanted;
   }
   const served = Object.fromEntries(Object.entries(calendars || {}).filter(([id]) => named.has(id)));
@@ -2248,11 +2257,7 @@ export function scenarioPayload({ name, entityId, automation, start, end, tracks
   const track_shifts = {};
   for (const track of tracks) {
     const keep = ORIGIN_DOMAINS.has(String(track.entity_id).split(".")[0]);
-    const saved = (ev) => {
-      if (keep || !ev || !("origin" in ev)) return ev;
-      const { origin, ...rest } = ev;
-      return rest;
-    };
+    const saved = (ev) => (keep ? ev : withoutOrigin(ev));
     if (track.initial) initial_states[track.entity_id] = saved(track.initial);
     for (const ev of track.events) events.push(saved(ev));
     // A shifted track saves the events it parked outside the window too (restoreShift
@@ -2267,7 +2272,8 @@ export function scenarioPayload({ name, entityId, automation, start, end, tracks
   // Lanes (#48): every lane's events (parked ones too, with their `edited` marks), as the
   // tracks' are, so a scenario keeps its presses after the recorder purged them; and each
   // shifted lane's offset.
-  const bus_events = (lanes || []).flatMap((l) => [...(l.shift?.before ?? []), ...l.events, ...(l.shift?.after ?? [])]).sort((a, b) => parseTime(a.at) - parseTime(b.at));
+  // Without their origins (#53): the store refuses them, and a load adopts the recorded ones back.
+  const bus_events = (lanes || []).flatMap((l) => [...(l.shift?.before ?? []), ...l.events, ...(l.shift?.after ?? [])].map(withoutOrigin)).sort((a, b) => parseTime(a.at) - parseTime(b.at));
   const lane_shifts = Object.fromEntries((lanes || []).filter((l) => trackOffset(l)).map((l) => [l.id, { offset: trackOffset(l) }]));
   return {
     name: String(name ?? "").trim(),
