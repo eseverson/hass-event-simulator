@@ -63,6 +63,8 @@ jobs:
           pip install "$FRONTEND"
           # ZHA's own device-trigger code runs in the sandbox (zha device triggers), so its packages must be importable.
           pip install $(python scripts/integration_requirements.py zha)
+          # The Trend helper the sandbox sets up needs numpy; the old harness happened to pull it in, core's does not.
+          pip install $(python scripts/integration_requirements.py trend)
 
       - name: Run the test suite
         env:
